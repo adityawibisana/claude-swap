@@ -1,0 +1,507 @@
+{
+"use strict";
+
+// ---- backend ---------------------------------------------------------------
+// Inside the app, calls go to Rust. Opened in a plain browser (or with
+// ?demo), the page runs on built-in sample data so it can be previewed.
+
+const T = window.__TAURI__;
+const DEMO = !T || location.search.includes("demo");
+
+const demoBackend = () => {
+  const now = Date.now();
+  const iso = (ms) => new Date(now + ms).toISOString();
+  const H = 3600e3;
+  const win = (key, label, u, inMs) => ({ key, label, utilization: u, resetsAt: inMs == null ? null : iso(inMs) });
+  const acct = (number, email, plan, h5, r5, d7, r7, extra = {}) => ({
+    number, email, alias: null, plan, organization: null, active: false, disabled: false, status: "ok", switchable: true,
+    fiveHour: win("five_hour", "5h", h5, r5), sevenDay: win("seven_day", "7d", d7, r7),
+    windows: [win("five_hour", "5h", h5, r5), win("seven_day", "7d", d7, r7)], usageError: null, usageAgeSecs: 20, ...extra,
+  });
+  const accounts = [
+    acct(1, "work@example.com", "Max 20x", 72, 1.67 * H, 41, 58 * H, { alias: "work" }),
+    acct(2, "personal@example.com", "Pro", 12, 3.1 * H, 88, 22 * H),
+    acct(3, "team@example.org", "Team", 0, null, 22, 104 * H, { alias: "dev", organization: "Example Org" }),
+    acct(4, "old@example.net", "Pro", null, null, null, null, { status: "dead", switchable: false, fiveHour: null, sevenDay: null, windows: [], usageAgeSecs: null }),
+  ];
+  accounts[0].windows.push(win("model:fable", "Fable 7d", 15, 58 * H));
+  let active = 1;
+  let settings = { autoEnabled: true, strategy: "best", threshold: 90, weeklyThreshold: 97, cooldownSecs: 300, pollSecs: 60 };
+  const log = [
+    { at: now - 2 * 60e3, text: "Switched personal@example.com → work@example.com", by: "Auto-switch" },
+    { at: now - 95 * 60e3, text: "Saved team@example.org as account 3", by: "You" },
+    { at: now - 26 * H, text: "old@example.net needs to sign in again: its saved sign-in was refused", by: "Usage check" },
+  ];
+  const snap = () => ({
+    accounts: accounts.map((a) => ({ ...a, active: a.number === active, switchable: a.status === "ok" && a.number !== active })),
+    active, liveEmail: accounts.find((a) => a.number === active).email, liveUnsaved: false, settings, log, dataDir: "~/.claude-swap-backup",
+  });
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  return {
+    invoke: async (cmd, args = {}) => {
+      await wait(120);
+      switch (cmd) {
+        case "snapshot": return snap();
+        case "switch_to": {
+          const from = active; active = args.number;
+          const email = accounts.find((a) => a.number === active).email;
+          log.unshift({ at: Date.now(), text: `Switched ${accounts.find((a) => a.number === from).email} → ${email}`, by: "You" });
+          return { from, to: active, email, warning: null };
+        }
+        case "switch_best": return { from: active, to: (active = 3), email: "team@example.org", warning: null };
+        case "set_settings": settings = { ...settings, ...args.settings }; return settings;
+        case "set_disabled": accounts.find((a) => a.number === args.number).disabled = args.disabled; return null;
+        case "set_alias": accounts.find((a) => a.number === args.number).alias = args.alias || null; return null;
+        case "signin_start": await wait(500); return "https://claude.ai/oauth/authorize?code=true&client_id=demo&state=demo";
+        case "signin_code": await wait(600); return 5;
+        case "add_current": return 1;
+        case "open_terminal": return accounts.find((a) => a.number === args.number).email;
+        default: return null;
+      }
+    },
+    listen: async () => () => {},
+  };
+};
+
+const backend = DEMO ? demoBackend() : { invoke: T.core.invoke, listen: T.event.listen };
+const call = (cmd, args) => backend.invoke(cmd, args);
+
+// ---- helpers ---------------------------------------------------------------
+
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const $ = (sel) => document.querySelector(sel);
+const pct = (w) => (w && w.utilization != null ? Math.round(w.utilization) : null);
+const color = (u) => (u == null ? "var(--line-2)" : u >= 90 ? "var(--hot)" : u >= 70 ? "var(--amber)" : "var(--blue)");
+const icon = {
+  term: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8l4 4-4 4M12 17h7"/></svg>',
+  more: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" style="fill:none;stroke:currentColor;stroke-width:2.4"><path d="M12 5v14M5 12h14"/></svg>',
+};
+
+function until(iso) {
+  if (!iso) return null;
+  const ms = new Date(iso).getTime() - Date.now();
+  if (!(ms > 0)) return "now";
+  const m = Math.round(ms / 60e3);
+  if (m < 60) return `in ${m} m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `in ${h} h ${String(m % 60).padStart(2, "0")} m`;
+  return new Date(iso).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+function ago(ms) {
+  const s = Math.round((Date.now() - ms) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  const d = new Date(ms);
+  const today = new Date();
+  if (d.toDateString() === today.toDateString()) return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+
+let toastTimer;
+function toast(text, isError = false) {
+  const t = $("#toast");
+  t.textContent = text;
+  t.className = "toast" + (isError ? " err" : "");
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), isError ? 7000 : 4000);
+}
+
+async function act(promise, done) {
+  try {
+    const r = await promise;
+    if (done) toast(typeof done === "function" ? done(r) : done);
+    await refresh(false);
+    return r;
+  } catch (e) {
+    toast(String(e), true);
+    await refresh(false);
+    return undefined;
+  }
+}
+
+// ---- state -----------------------------------------------------------------
+
+let snap = null;
+let view = "accounts";
+let openMenu = null;
+
+async function refresh(collect) {
+  try {
+    snap = await call("snapshot", { collect });
+  } catch (e) {
+    toast(String(e), true);
+  }
+  render();
+}
+
+function setView() {
+  const v = location.hash.replace("#", "");
+  view = ["accounts", "auto", "sessions"].includes(v) ? v : "accounts";
+  document.querySelectorAll(".side a").forEach((a) => a.classList.toggle("on", a.dataset.view === view));
+  openMenu = null;
+  render();
+}
+
+// ---- views -----------------------------------------------------------------
+
+function sideStatus() {
+  const s = snap?.settings;
+  if (!s) return "";
+  return s.autoEnabled
+    ? `<b><span class="dot"></span>Auto-switch on</b><div style="margin-top:4px">${s.strategy === "best" ? "Most quota left" : "Weekly first"}, switches at ${Math.round(s.threshold)}%.</div>`
+    : `<b><span class="dot off"></span>Auto-switch off</b><div style="margin-top:4px">You switch by hand.</div>`;
+}
+
+function usageRow(w, label) {
+  const u = pct(w);
+  return `<div class="urow"><span>${esc(label)}</span><div class="bar"><i style="width:${u ?? 0}%;background:${color(u)}"></i></div><b>${u == null ? "–" : u + "%"}</b></div>`;
+}
+
+function tagFor(a) {
+  if (a.status === "dead") return ["warn", "Sign in again"];
+  if (a.status === "no-login") return ["warn", "No sign-in"];
+  if (a.active) return ["active", "Active"];
+  if (a.disabled) return ["muted", "Paused"];
+  if (a.status === "inference-only") return ["muted", "No usage data"];
+  const peak = Math.max(pct(a.fiveHour) ?? 0, pct(a.sevenDay) ?? 0);
+  return peak >= 85 ? ["near", "Near limit"] : ["ready", "Ready"];
+}
+
+function card(a) {
+  const [tagClass, tagText] = tagFor(a);
+  const metaBits = [`Account ${a.number}`, a.plan, a.alias && `“${a.alias}”`, a.organization].filter(Boolean).map(esc).join(" · ");
+  const resets = [a.fiveHour?.resetsAt && `5h resets ${until(a.fiveHour.resetsAt)}`, a.sevenDay?.resetsAt && `7d resets ${until(a.sevenDay.resetsAt)}`].filter(Boolean).join(" · ");
+  let body = "";
+  if (a.status === "dead") {
+    body = `<p class="box">The saved sign-in stopped working. Sign in again to bring this account back.</p>`;
+  } else if (a.status === "inference-only") {
+    body = `<p class="box muted-box">This is a setup token: it runs Claude Code but can't read usage, so auto-switch leaves it alone.</p>`;
+  } else if (a.windows.length) {
+    body = `<div style="display:flex;flex-direction:column;gap:8px">${a.windows.map((w) => usageRow(w, w.label)).join("")}${resets ? `<div class="meta">${esc(resets)}</div>` : ""}</div>`;
+  } else {
+    body = `<p class="box muted-box">${esc(a.usageError ? "No reading: " + a.usageError : "Checking usage…")}</p>`;
+  }
+  let main;
+  if (a.status === "dead" || a.status === "no-login") main = `<button class="btn warn" data-act="signin">Sign in again</button>`;
+  else if (a.active) main = `<span class="inuse">In use</span>`;
+  else main = `<button class="btn primary" data-act="switch" data-n="${a.number}" ${a.switchable ? "" : "disabled"}>Switch</button>`;
+  const menu = openMenu === a.number
+    ? `<div class="menu-list" role="menu">
+        <button role="menuitem" data-act="rename" data-n="${a.number}">Rename…</button>
+        <button role="menuitem" data-act="pause" data-n="${a.number}">${a.disabled ? "Put back in rotation" : "Leave out of auto-switch"}</button>
+        <button role="menuitem" data-act="remove" data-n="${a.number}" ${a.active ? "disabled" : ""}>Remove…</button>
+      </div>` : "";
+  return `<article class="card${a.active ? " active" : ""}">
+    <div class="head"><div><div class="email">${esc(a.email)}</div><div class="meta">${metaBits}</div></div><span class="tag ${tagClass}">${tagText}</span></div>
+    ${body}
+    <div class="foot">${main}
+      <button class="icon-btn" data-act="term" data-n="${a.number}" aria-label="Open Claude Code as ${esc(a.email)}" title="Open Claude Code as this account">${icon.term}</button>
+      <div class="menu"><button class="icon-btn" data-act="menu" data-n="${a.number}" aria-label="More for ${esc(a.email)}" aria-expanded="${openMenu === a.number}">${icon.more}</button>${menu}</div>
+    </div>
+  </article>`;
+}
+
+function hero(a, s) {
+  const h5 = pct(a.fiveHour), d7 = pct(a.sevenDay);
+  const chips = [`Account ${a.number}`, a.plan, a.alias && `“${a.alias}”`].filter(Boolean).map((c) => `<span class="chip">${esc(c)}</span>`).join("");
+  const block = (label, w, u, mark) => `<div>
+      <div class="wline"><span class="label">${label}</span><span class="label">${w?.resetsAt ? "resets " + esc(until(w.resetsAt)) : ""}</span></div>
+      <div class="big">${u == null ? "–" : u + "%"}</div>
+      <div class="hbar"><i style="width:${u ?? 0}%;background:${color(u)}"></i>${mark != null ? `<span class="mark" style="left:${mark}%"></span>` : ""}</div>
+      <div class="hint">${mark != null ? `White mark: auto-switch line, ${Math.round(mark)}%` : a.usageError ? esc(a.usageError) : a.usageAgeSecs != null ? `Updated ${a.usageAgeSecs < 60 ? a.usageAgeSecs + " s" : Math.round(a.usageAgeSecs / 60) + " min"} ago` : ""}</div>
+    </div>`;
+  return `<section class="hero" aria-label="Active account">
+    <div><div class="label">Claude Code is using</div><div class="who">${esc(a.email)}</div><div class="chips">${chips}</div></div>
+    ${block("5-hour window", a.fiveHour, h5, s.autoEnabled ? s.threshold : null)}
+    ${block("7-day window", a.sevenDay, d7, s.autoEnabled ? s.weeklyThreshold : null)}
+  </section>`;
+}
+
+function logTable(entries) {
+  if (!entries.length) return `<p class="meta">Nothing yet. Switches and sign-ins show up here.</p>`;
+  return `<div class="scroll"><table><thead><tr><th>When</th><th>What happened</th><th>By</th></tr></thead><tbody>${entries
+    .slice(0, 8)
+    .map((e) => `<tr><td class="t">${esc(ago(e.at))}</td><td>${esc(e.text)}</td><td class="t">${esc(e.by)}</td></tr>`)
+    .join("")}</tbody></table></div>`;
+}
+
+function viewAccounts() {
+  const s = snap.settings;
+  const active = snap.accounts.find((a) => a.active);
+  const others = snap.accounts.filter((a) => a.windows.length).length > 1;
+  const top = `<header class="top"><div><h1>Accounts</h1><p class="sub">Claude Code and the VS Code extension use the active account. Switch any time; you don't need to restart.</p></div>
+    <div class="row">${others ? `<button class="btn" data-act="best">Switch to most quota left</button>` : ""}<button class="btn primary" data-act="add">${icon.plus}Add account</button></div></header>`;
+  const unsaved = snap.liveUnsaved
+    ? `<div class="notice"><span>Claude Code is signed in to <b>${esc(snap.liveEmail)}</b>, which isn't saved yet.</span><button class="btn primary" data-act="save-current">Save it</button></div>` : "";
+  if (!snap.accounts.length) {
+    return top + unsaved + `<section class="panel empty"><h2>Add your first account</h2>
+      <p class="sub" style="margin:0 auto 18px">Save the account Claude Code is signed in to now, then sign in to the others. claude-swap keeps each sign-in and swaps them for you.</p>
+      <div class="row" style="justify-content:center"><button class="btn primary" data-act="save-current">Save the current login</button><button class="btn" data-act="add">Sign in to another account</button></div></section>`;
+  }
+  const notSaved = !active && !snap.liveUnsaved && snap.liveEmail == null
+    ? `<div class="notice warn">Claude Code is signed out. Pick an account below to sign it in.</div>` : "";
+  return top + unsaved + notSaved + (active ? hero(active, s) : "") +
+    `<section aria-label="All accounts"><h2>All accounts</h2><div class="grid">${snap.accounts.map(card).join("")}</div></section>
+     <section class="panel"><h2>Recent activity</h2>${logTable(snap.log)}</section>`;
+}
+
+function viewAuto() {
+  const s = snap.settings;
+  const strategies = [
+    ["best", "Most quota left", "When the active account reaches its line, move to the account with the most room."],
+    ["weekly-first", "Weekly first", "Move to the account whose weekly window resets soonest, so weekly quota isn't wasted."],
+  ];
+  const slider = (id, label, value, min, max, hint) => `<div class="field">
+    <div class="wline"><label for="${id}">${label}</label><b id="${id}-v">${Math.round(value)}%</b></div>
+    <input id="${id}" type="range" min="${min}" max="${max}" step="1" value="${Math.round(value)}">
+    <div class="meta">${hint}</div></div>`;
+  const select = (id, label, value, options) => `<div class="field"><label for="${id}" style="display:block;margin-bottom:4px">${label}</label>
+    <select id="${id}">${options.map(([v, t]) => `<option value="${v}" ${v === value ? "selected" : ""}>${t}</option>`).join("")}</select></div>`;
+  return `<header class="top"><div><h1>Auto-switch</h1><p class="sub">claude-swap watches usage and moves Claude Code to another account before the active one hits its limit. It's safe while Claude Code is working.</p></div>
+      <div class="row"><span style="font-weight:600">${s.autoEnabled ? "On" : "Off"}</span><button class="switch big-switch" role="switch" aria-checked="${s.autoEnabled}" aria-label="Auto-switch" data-act="auto-toggle"></button></div></header>
+    <div class="cols">
+      <section class="panel"><h2>Where to go next</h2>${strategies
+        .map(([id, name, desc]) => `<button class="opt ${s.strategy === id ? "on" : ""}" data-act="strategy" data-v="${id}" aria-pressed="${s.strategy === id}"><span class="radio"></span><span><b>${name}</b><small>${desc}</small></span></button>`)
+        .join("")}${nowLine(s)}</section>
+      <section class="panel"><h2>When to switch</h2>
+        ${slider("th", "5-hour line", s.threshold, 40, 99, "Leave the active account when its 5-hour window reaches this.")}
+        ${slider("wk", "Weekly line", s.weeklyThreshold, 40, 100, "Weekly and per-model windows can run higher before switching.")}
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px">
+          ${select("cool", "Wait after a switch", String(s.cooldownSecs), [["120", "2 minutes"], ["300", "5 minutes"], ["600", "10 minutes"], ["1800", "30 minutes"]])}
+          ${select("poll", "Check every", String(s.pollSecs), [["30", "30 seconds"], ["60", "1 minute"], ["120", "2 minutes"], ["300", "5 minutes"]])}
+        </div></section>
+    </div>
+    <section class="panel"><h2>Accounts in rotation</h2><p class="meta" style="margin:-4px 0 10px">An account left out keeps its sign-in, and you can still switch to it yourself.</p>
+      <div class="scroll"><table><thead><tr><th>Account</th><th>Now</th><th style="text-align:right">In rotation</th></tr></thead><tbody>
+      ${snap.accounts
+        .map((a) => `<tr><td><b>${esc(a.email)}</b><div class="meta">Account ${a.number}${a.plan ? " · " + esc(a.plan) : ""}</div></td>
+          <td class="t">${a.status === "dead" ? "sign in again" : `5h ${pct(a.fiveHour) ?? "–"}% · 7d ${pct(a.sevenDay) ?? "–"}%`}</td>
+          <td style="text-align:right"><button class="switch" role="switch" aria-checked="${!a.disabled}" aria-label="Keep ${esc(a.email)} in rotation" data-act="rotate" data-n="${a.number}"></button></td></tr>`)
+        .join("")}</tbody></table></div></section>
+    <section class="log" aria-label="Activity">${snap.log.length ? snap.log.slice(0, 12).map((e) => `<div><span>${esc(ago(e.at))}</span>  ${esc(e.text)} <span>· ${esc(e.by)}</span></div>`).join("") : "<div><span>Nothing yet.</span></div>"}</section>`;
+}
+
+function nowLine(s) {
+  const active = snap.accounts.find((a) => a.active);
+  if (!active) return "";
+  const peak = (a) => Math.max(pct(a.fiveHour) ?? 0, ...a.windows.filter((w) => w.key !== "five_hour").map((w) => pct(w) ?? 0));
+  const room = snap.accounts
+    .filter((a) => !a.active && !a.disabled && a.status === "ok" && a.windows.length && (pct(a.fiveHour) ?? 0) < s.threshold - 5 && peak(a) < s.weeklyThreshold - 5)
+    .sort((a, b) => (s.strategy === "best" ? peak(a) - peak(b) : new Date(a.sevenDay?.resetsAt || 8.64e15) - new Date(b.sevenDay?.resetsAt || 8.64e15)))[0];
+  const h5 = pct(active.fiveHour);
+  const next = room ? `it would move to <b>${esc(room.email)}</b>` : "no other account has room right now";
+  return `<div class="notice" style="margin-top:6px;display:block"><b>Right now</b><div class="meta" style="margin-top:2px">${esc(active.email)} is at ${h5 ?? "–"}% of its 5-hour window. At ${Math.round(s.threshold)}%, ${next}.</div></div>`;
+}
+
+function viewSessions() {
+  const usable = snap.accounts.filter((a) => a.status === "ok" || a.status === "inference-only");
+  return `<header class="top"><div><h1>Sessions</h1><p class="sub">Run two accounts at once. A session opens Claude Code in a new terminal as the account you pick. Everything else stays on the active account.</p></div></header>
+    <section class="panel">
+      <div class="cols" style="gap:14px;align-items:end">
+        <div class="field" style="margin:0"><label for="s-acct" style="display:block;margin-bottom:4px">Account</label>
+          <select id="s-acct">${usable.map((a) => `<option value="${a.number}">${esc(a.email)}${a.active ? " (active)" : ""}</option>`).join("")}</select></div>
+        <div class="field" style="margin:0"><label for="s-dir" style="display:block;margin-bottom:4px">Folder</label>
+          <input id="s-dir" type="text" placeholder="Your home folder" value="${esc(localStorageGet("cswap.folder") || "")}"></div>
+      </div>
+      <div class="row" style="margin-top:14px"><button class="btn primary" data-act="session" ${usable.length ? "" : "disabled"}>Open Claude Code in a terminal</button></div>
+    </section>
+    <section class="panel"><h2>How it works</h2>
+      <ul style="margin:0;padding-left:20px;color:var(--mute)">
+        <li>Each account gets its own Claude Code profile, so its sign-in never touches your main one.</li>
+        <li>Picking the active account just opens plain Claude Code.</li>
+        <li>If a session renews its sign-in, claude-swap takes the newer one back before it uses that account again.</li>
+      </ul></section>`;
+}
+
+function localStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
+function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
+
+function render() {
+  $("#side-status").innerHTML = sideStatus();
+  if (!snap) {
+    $("#main").innerHTML = `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Loading your accounts…</p>`;
+    return;
+  }
+  const focused = document.activeElement?.id;
+  $("#main").innerHTML = view === "auto" ? viewAuto() : view === "sessions" ? viewSessions() : viewAccounts();
+  if (focused && document.getElementById(focused)) document.getElementById(focused).focus();
+}
+
+// ---- dialogs ---------------------------------------------------------------
+
+const dialog = $("#dialog");
+function showDialog(html) {
+  dialog.innerHTML = html;
+  if (!dialog.open) dialog.showModal();
+}
+function closeDialog() {
+  if (dialog.open) dialog.close();
+}
+dialog.addEventListener("close", () => {
+  if (signinRunning) { call("signin_cancel"); signinRunning = false; }
+});
+
+let signinRunning = false;
+let addTab = "signin";
+let signinLink = null;
+
+function addDialog() {
+  const tabs = `<div class="tabs"><button data-act="tab" data-v="signin" class="${addTab === "signin" ? "on" : ""}">Sign in to another account</button><button data-act="tab" data-v="current" class="${addTab === "current" ? "on" : ""}">Save the current login</button></div>`;
+  let body;
+  if (addTab === "signin") {
+    body = `<ol class="steps">
+      <li><span class="num">1</span><div style="flex:1"><b>Open the sign-in page in a private window</b>
+        <div class="meta">A normal window already signed in to claude.ai would sign in that same account again.</div>
+        ${signinLink
+          ? `<div class="link" id="link">${esc(signinLink)}</div><div class="row" style="margin-top:8px"><button class="btn primary" data-act="copy-link">Copy link</button><button class="btn" data-act="open-link">Open in browser</button></div>`
+          : `<div class="row" style="margin-top:8px"><button class="btn primary" data-act="signin-start" ${signinRunning ? "disabled" : ""}>${signinRunning ? '<span class="spin"></span> Starting Claude Code…' : "Get sign-in link"}</button></div>`}
+      </div></li>
+      <li><span class="num">2</span><div style="flex:1"><label for="code"><b>Paste the code the page shows</b></label>
+        <input id="code" type="text" autocomplete="off" spellcheck="false" placeholder="Paste code" style="margin-top:8px" ${signinLink ? "" : "disabled"}></div></li>
+      <li><span class="num">3</span><div style="flex:1"><label for="alias"><b>Short name</b> <span class="meta">(optional)</span></label>
+        <input id="alias" type="text" placeholder="e.g. work" style="margin-top:8px"></div></li>
+    </ol>
+    <div class="end"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="signin-finish" ${signinLink ? "" : "disabled"}>Add account</button></div>`;
+  } else {
+    const who = snap?.liveEmail;
+    body = who
+      ? `<div class="panel" style="border:1px solid var(--line);padding:14px 16px"><b>${esc(who)}</b><div class="meta">Signed in to Claude Code on this computer${snap.liveUnsaved ? " · not saved yet" : " · already saved"}</div></div>
+         <div><label for="alias"><b>Short name</b> <span class="meta">(optional)</span></label><input id="alias" type="text" placeholder="e.g. work" style="margin-top:8px"></div>
+         <p class="meta" style="margin:0">Don't sign out inside Claude Code to switch accounts: signing out can cancel the saved sign-in of the account you leave. Use “Sign in to another account” instead.</p>
+         <div class="end"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="save-current-go">Save</button></div>`
+      : `<p class="box">Claude Code isn't signed in on this computer. Use “Sign in to another account”.</p><div class="end"><button class="btn" data-act="close">Close</button></div>`;
+  }
+  showDialog(`<div class="dlg"><div><h2>Add an account</h2><p class="sub">The account you're using stays active.</p></div>${tabs}${body}</div>`);
+}
+
+function renameDialog(a) {
+  showDialog(`<form class="dlg" id="rename-form"><h2>Rename ${esc(a.email)}</h2>
+    <div><label for="new-alias"><b>Short name</b></label><input id="new-alias" type="text" value="${esc(a.alias || "")}" style="margin-top:8px" data-n="${a.number}">
+    <div class="meta" style="margin-top:6px">Letters, digits, - _ and . Leave empty to remove it.</div></div>
+    <div class="end"><button type="button" class="btn" data-act="close">Cancel</button><button class="btn primary">Save</button></div></form>`);
+  setTimeout(() => $("#new-alias")?.focus(), 0);
+}
+
+function removeDialog(a) {
+  showDialog(`<div class="dlg"><h2>Remove ${esc(a.email)}?</h2>
+    <p class="sub" style="margin:0">claude-swap forgets this account and deletes its saved sign-in. The account itself isn't touched, and you can add it again later.</p>
+    <div class="end"><button class="btn" data-act="close">Keep it</button><button class="btn primary" data-act="remove-go" data-n="${a.number}" style="background:var(--hot);border-color:var(--hot)">Remove</button></div></div>`);
+}
+
+// ---- events ----------------------------------------------------------------
+
+const byNumber = (n) => snap.accounts.find((a) => a.number === Number(n));
+
+async function saveSettings(patch) {
+  const next = { ...snap.settings, ...patch };
+  snap.settings = next;
+  render();
+  await act(call("set_settings", { settings: next }));
+}
+
+document.addEventListener("click", async (ev) => {
+  const el = ev.target.closest("[data-act]");
+  if (!el) {
+    if (openMenu !== null && !ev.target.closest(".menu")) { openMenu = null; render(); }
+    return;
+  }
+  const n = el.dataset.n != null ? Number(el.dataset.n) : null;
+  switch (el.dataset.act) {
+    case "switch":
+      el.disabled = true;
+      el.innerHTML = '<span class="spin"></span>';
+      await act(call("switch_to", { number: n }), (o) => `Switched to ${o.email}. Claude Code picks it up on its next request.` + (o.warning ? " " + o.warning : ""));
+      break;
+    case "best":
+      el.disabled = true;
+      await act(call("switch_best"), (o) => `Switched to ${o.email}, the account with the most room.`);
+      break;
+    case "add": addTab = "signin"; signinLink = null; addDialog(); break;
+    case "save-current": addTab = "current"; addDialog(); break;
+    case "tab": addTab = el.dataset.v; addDialog(); break;
+    case "close": closeDialog(); break;
+    case "signin-start":
+      signinRunning = true; addDialog();
+      try { signinLink = await call("signin_start"); } catch (e) { signinRunning = false; toast(String(e), true); }
+      addDialog();
+      $("#code")?.focus();
+      break;
+    case "copy-link":
+      try { await navigator.clipboard.writeText(signinLink); toast("Link copied. Open it in a private window."); } catch { toast("Select the link and copy it.", true); }
+      break;
+    case "open-link": act(call("open_link", { url: signinLink })); break;
+    case "signin-finish": {
+      const code = $("#code").value.trim();
+      if (!code) { toast("Paste the code the sign-in page shows.", true); return; }
+      el.disabled = true; el.innerHTML = '<span class="spin"></span> Signing in…';
+      const alias = $("#alias").value;
+      const slot = await act(call("signin_code", { code, alias }), (s) => `Added as account ${s}.`);
+      signinRunning = false;
+      if (slot !== undefined) { signinLink = null; closeDialog(); } else { el.disabled = false; el.textContent = "Add account"; }
+      break;
+    }
+    case "save-current-go": {
+      const alias = $("#alias").value;
+      const slot = await act(call("add_current", { alias }), (s) => `Saved as account ${s}.`);
+      if (slot !== undefined) closeDialog();
+      break;
+    }
+    case "signin": addTab = "signin"; signinLink = null; addDialog(); break;
+    case "term":
+      await act(call("open_terminal", { number: n, folder: null }), (e) => `Opened Claude Code as ${e}.`);
+      break;
+    case "menu": openMenu = openMenu === n ? null : n; render(); break;
+    case "rename": openMenu = null; render(); renameDialog(byNumber(n)); break;
+    case "pause": { openMenu = null; const a = byNumber(n); await act(call("set_disabled", { number: n, disabled: !a.disabled })); break; }
+    case "remove": openMenu = null; render(); removeDialog(byNumber(n)); break;
+    case "remove-go": closeDialog(); await act(call("remove_account", { number: n }), "Account removed."); break;
+    case "auto-toggle": await saveSettings({ autoEnabled: !snap.settings.autoEnabled }); break;
+    case "strategy": await saveSettings({ strategy: el.dataset.v }); break;
+    case "rotate": { const a = byNumber(n); await act(call("set_disabled", { number: n, disabled: !a.disabled })); break; }
+    case "session": {
+      const folder = $("#s-dir").value.trim();
+      localStorageSet("cswap.folder", folder);
+      await act(call("open_terminal", { number: Number($("#s-acct").value), folder: folder || null }), (e) => `Opened Claude Code as ${e}.`);
+      break;
+    }
+  }
+});
+
+document.addEventListener("submit", async (ev) => {
+  if (ev.target.id !== "rename-form") return;
+  ev.preventDefault();
+  const input = $("#new-alias");
+  const ok = await act(call("set_alias", { number: Number(input.dataset.n), alias: input.value.trim() || null }), "Name saved.");
+  if (ok !== undefined) closeDialog();
+});
+
+document.addEventListener("input", (ev) => {
+  const id = ev.target.id;
+  if (id === "th" || id === "wk") $(`#${id}-v`).textContent = ev.target.value + "%";
+});
+
+document.addEventListener("change", async (ev) => {
+  const id = ev.target.id;
+  if (id === "th") await saveSettings({ threshold: Number(ev.target.value) });
+  if (id === "wk") await saveSettings({ weeklyThreshold: Number(ev.target.value) });
+  if (id === "cool") await saveSettings({ cooldownSecs: Number(ev.target.value) });
+  if (id === "poll") await saveSettings({ pollSecs: Number(ev.target.value) });
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && openMenu !== null) { openMenu = null; render(); }
+  if (ev.key === "Enter" && ev.target.id === "code") document.querySelector('[data-act="signin-finish"]')?.click();
+});
+
+window.addEventListener("hashchange", setView);
+
+backend.listen("changed", () => { if (!dialog.open && openMenu === null && !document.activeElement?.matches("input,select")) refresh(false); });
+backend.listen("notice", (e) => toast(e.payload));
+
+setView();
+refresh(true);
+setInterval(() => { if (!document.hidden) refresh(true); }, 30000);
+}

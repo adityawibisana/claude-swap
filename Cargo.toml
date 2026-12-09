@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/cswap-core", "crates/cswap-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/adityawibisana/claude-swap"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -17,3 +17,11 @@ docs/superpowers/
 
 # cswap export files: they hold account logins in plain text
 *.cswap
+
+# Rust build output
+/target/
+crates/*/target/
+crates/cswap-app/gen/
+
+# Local browser-automation output
+/.playwright-mcp/

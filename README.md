@@ -1,34 +1,117 @@
-<!-- README rule: say what the user can do, give a minimal example, and mention only caveats that change their decision.
-     Mechanics go in docs/, rationale in the PR. When behavior changes, edit the existing text instead of appending. -->
+<p align="center">
+  <img src="assets/desktop-accounts.png" alt="claude-swap desktop: every Claude account, its usage and a one-click switch" width="900">
+</p>
+
+<h1 align="center">claude-swap for desktop</h1>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/realiti4/claude-swap/main/assets/banner.png" alt="claude-swap" width="760">
+  <b>All your Claude Code accounts in one window. One click to switch. Or let it switch for you before you hit a limit.</b>
 </p>
 
 <p align="center">
-  <b>claude-swap is a multi-account switcher for Claude Code.</b>
-</p>
-
-<p align="center">
-  <a href="#installation">Install</a> ·
-  <a href="#usage">Usage</a> ·
-  <a href="#automatic-switching">Auto-switch</a> ·
-  <a href="#interactive-dashboard-tui">Dashboard</a> ·
-  <a href="#menu-bar-macos">Menu bar</a> ·
-  <a href="#documentation">Docs</a>
+  <a href="#get-it-running">Get it running</a> ·
+  <a href="#what-you-get">What you get</a> ·
+  <a href="#safe-with-your-logins">Safety</a> ·
+  <a href="#the-original-command-line-tool">Original CLI</a>
 </p>
 
 ---
 
-Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
+You have a work account, a personal one, maybe a team seat. One of them hits its 5-hour limit in the middle of a task, and the usual fix is logging out, logging in, and losing your flow.
 
-## Installation
+claude-swap for desktop keeps every account signed in and shows how much each one has left. Switching takes a click, and Claude Code and the VS Code extension pick the new account up on their next request, without a restart. Turn on auto-switch and it moves you to the account with the most room before you run dry.
+
+> **A port, rebuilt as an app.** This is a port of [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol, converted from a Python command-line tool into a native desktop app written in Rust with [Tauri](https://tauri.app). It reads and writes the same saved accounts, so anything you set up with `cswap` shows up here, and the other way round. The original CLI still lives in this repository, documented [below](#the-original-command-line-tool).
+
+## What you get
+
+### Every account at a glance
+
+The account Claude Code uses now sits at the top with its 5-hour and 7-day windows in big numbers. Below it, each saved account shows its plan, its usage bars (per-model windows too), when they reset, and a **Switch** button. Accounts whose sign-in stopped working are flagged, so you find out before you need them.
+
+### Auto-switch, with the rules on screen
+
+<p align="center"><img src="assets/desktop-auto-switch.png" alt="Auto-switch settings: strategy, thresholds and the accounts in rotation" width="820"></p>
+
+Pick where to go next (**most quota left**, or **weekly first** so weekly quota that is about to reset doesn't go to waste), drag the lines at which it should leave an account, and choose which accounts stay in rotation. A **Right now** box tells you exactly what would happen next, and every switch lands in the activity log with the reason.
+
+### Adding an account takes a minute
+
+<p align="center"><img src="assets/desktop-add-account.png" alt="Add an account: get a sign-in link, paste the code" width="820"></p>
+
+Click **Add account**, open the link in a private window, sign in, paste the code. The account you are using stays active the whole time. Already signed in to Claude Code? **Save the current login** adds it in one step.
+
+### Two accounts at once
+
+**Sessions** opens Claude Code in a new terminal as any saved account, in the folder you choose, while everything else keeps using the active one. Each session gets its own profile, so it never touches your main login.
+
+### Lives in the tray
+
+Close the window and claude-swap keeps running in the system tray (the menu bar on macOS). The tray menu shows each account's usage and switches with one click.
+
+## Get it running
+
+There are no prebuilt downloads yet, so you build it once. You need:
+
+- [Rust](https://rustup.rs), current stable
+- Claude Code installed (`claude` on your PATH) and signed in
+- On Linux: the WebKitGTK and tray libraries, for example on Ubuntu or Debian `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev`. Windows and macOS need nothing extra.
+
+Then:
+
+```bash
+git clone https://github.com/adityawibisana/claude-swap
+cd claude-swap
+cargo run --release -p cswap-app
+```
+
+To build an installer (`.msi`, `.dmg`, `.deb`/`.AppImage`) instead:
+
+```bash
+cargo install tauri-cli --version "^2"
+cd crates/cswap-app && cargo tauri build
+```
+
+The first time it opens, click **Save it** to keep the login Claude Code already has, then **Add account** for the rest.
+
+Want to see the interface before building anything? Open `crates/cswap-app/ui/index.html` in a browser: without the app behind it, it runs on sample accounts.
+
+## Safe with your logins
+
+claude-swap handles your sign-ins, so the port keeps the original's safety rules:
+
+- **It talks only to Anthropic**, with the same calls Claude Code makes: renewing a sign-in, reading usage and checking which account a login belongs to.
+- **It waits its turn.** A switch takes the same locks Claude Code uses before it touches the login, so a switch in the middle of a running task doesn't corrupt anything.
+- **A login is only filed under an account once it is proven to belong to it.** A login it can't identify is set aside, not saved over another account.
+- **If a switch fails halfway, it is rolled back.**
+- **Your other settings are left alone.** A switch replaces the login and the account entry in Claude Code's config, and keeps everything else as it was.
+
+Saved accounts live where the CLI keeps them: `~/.claude-swap-backup` on macOS and Windows, `~/.local/share/claude-swap` on Linux. On macOS sign-ins are kept in the Keychain. The desktop app adds its own settings (`desktop-settings.json`) and session profiles (`desktop-sessions/`) next to them.
+
+Run auto-switch in one place at a time: either the desktop app or `cswap auto`, not both.
+
+## Under the hood
+
+| Crate | What it does |
+| --- | --- |
+| `crates/cswap-core` | Accounts, locks, switching, usage, sign-in and sessions, with no UI. Tested against a temporary home with a fake API (`cargo test`). |
+| `crates/cswap-app` | The Tauri app: window, tray and background auto-switch. The interface is plain HTML, CSS and JavaScript in `ui/`, with no web build step. |
+
+Ideas and bug reports are welcome in the [issues](https://github.com/adityawibisana/claude-swap/issues).
+
+---
+
+## The original command-line tool
+
+Everything below documents the original Python CLI, `cswap`, which this repository still contains in `src/`. It is the upstream project's documentation, kept for reference; links to `docs/` point at [realiti4/claude-swap](https://github.com/realiti4/claude-swap).
+
+### Installation
 
 ```bash
 uv tool install claude-swap     # or: pipx install claude-swap
 ```
 
-### Updating
+#### Updating
 
 ```bash
 cswap upgrade
@@ -36,9 +119,9 @@ cswap upgrade
 
 It finds your uv or pipx install and upgrades it. On Windows it prints the command to run instead.
 
-## Usage
+### Usage
 
-### Add the account you are logged in with
+#### Add the account you are logged in with
 
 ```bash
 cswap add
@@ -46,7 +129,7 @@ cswap add
 
 This saves the login Claude Code is using now.
 
-### Add other accounts
+#### Add other accounts
 
 ```bash
 cswap login
@@ -56,7 +139,7 @@ This prints a sign-in link. Open it in a private window, sign in to the other ac
 
 Logging in with another account inside Claude Code and running `cswap add` works too. Do not run `/logout` first: current Claude Code may revoke the refresh token stored for the account you are leaving.
 
-### Switch accounts
+#### Switch accounts
 
 Rotate to the next account:
 
@@ -85,7 +168,7 @@ Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy bes
 
 **Note:** You usually don't need to restart — on Linux/Windows the new account is picked up automatically, and on macOS after the Keychain cache expires. To apply it instantly, restart Claude Code or reopen the VS Code extension tab. See [Tips](#tips) for the per-platform details.
 
-### Automatic switching
+#### Automatic switching
 
 Let claude-swap watch your usage and switch for you. When the active account's 5-hour or 7-day window reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working:
 
@@ -142,7 +225,7 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 
 The exact rules (margins, landing, polling cadence, tier handling) are in [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md).
 
-### Run multiple accounts at the same time (session mode)
+#### Run multiple accounts at the same time (session mode)
 
 Launch Claude Code as a specific account in the current terminal only — every other terminal and the VS Code extension stay on your default account, so two accounts can work in parallel.
 
@@ -189,17 +272,17 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 </details>
 
-### Claude Desktop, a window per account (macOS and Windows, experimental)
+#### Claude Desktop, a window per account (macOS and Windows, experimental)
 
 `cswap desktop 2` opens a Claude Desktop window for account 2 beside your normal app; each account's window keeps its own sign-in, and you sign in there once. `cswap desktop` lists the windows. Details and limits are in [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md).
 
-### Interactive dashboard (TUI)
+#### Interactive dashboard (TUI)
 
 Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
 <img src="assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
-### Refresh expired tokens
+#### Refresh expired tokens
 
 If an account's login expires or its refresh token dies (auto-switch quarantines and reports such an account), sign it in again:
 
@@ -209,7 +292,7 @@ cswap login 2
 
 This replaces the stored login without creating a duplicate, whether or not it is the account you are using. You can also replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own (a stale export can carry an already-superseded token).
 
-### Other commands
+#### Other commands
 
 ```bash
 cswap run 2                     # Run an account in this terminal only (session mode)
@@ -248,13 +331,13 @@ cswap purge                     # Remove all claude-swap data
 
 The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working.
 
-## Tips
+### Tips
 
 - **Do you need to restart after switching?** Usually not. On **Linux and Windows**, credentials are stored in a file and Claude Code re-reads them whenever that file changes, so the new account takes effect on your next message — no restart needed. On **macOS**, credentials live in the Keychain, which Claude Code caches for about 30 seconds; a running session picks up the switch once that cache expires. Restart Claude Code (or close and reopen the VS Code extension tab) only if you want the change to apply instantly.
 - **Continuing sessions after switching:** You can keep using the same Claude Code session after switching — run `cswap switch` in any terminal and carry on. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use more tokens as the conversation cache rebuilds. Your conversation stays available when you switch accounts. If the accounts belong to different organizations, [some models](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) may need to work through earlier steps again because they can't reuse the original account's thinking. This applies between separate personal plans too, since each is its own organization.
 - **"This session belongs to another account":** If an open Claude Code session stops with this after a switch, answer the dialog to keep going. On Claude Code 2.1.337 or newer, choose "Continue, and don't ask again for …" to stop being asked for that pair of accounts, or set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` to turn the dialog off; see [Running alongside Claude Code](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
 
-## How it works
+### How it works
 
 - Backs up OAuth tokens and config when you add an account
 - Swaps only the account-specific Claude login when you switch accounts;
@@ -266,7 +349,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 - Usage numbers refresh every few minutes — faster for an account being used or close to switching, slower for idle ones — keeping cswap comfortably inside Anthropic's rate limits however many dashboards you keep open on a machine. An age note like `· 6m ago` just means the next scheduled check hasn't come yet, not that something is stuck. A `last read 2h ago (http-429)` line above an account's numbers means its latest check failed, and a row reading `?   reset <time>` (a bare `?` in the menu bar) is a window that has reset since the numbers were read.
 - The plan shown after each slot (`· Ultra`, `· Pro`, `· Team`) comes from your account profile and refreshes every six hours, independently of usage; a subscription that has lapsed shows as a highlighted `Free`.
 
-## Data locations
+### Data locations
 
 | Platform | Credentials | Config backups |
 |----------|-------------|----------------|
@@ -287,7 +370,7 @@ If several machines share your home directory, run cswap on only one of them at 
 
 </details>
 
-## Menu bar (macOS)
+### Menu bar (macOS)
 
 <details>
 <summary>Optional macOS menu bar app — usage at a glance, click to switch</summary>
@@ -314,9 +397,9 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 
 </details>
 
-## Advanced
+### Advanced
 
-### Configuration
+#### Configuration
 
 Tool preferences live in `settings.json` in the backup root; `cswap config` reads and edits it with validation, so you never have to find the file or guess valid ranges. To keep a `settings.json` under version control untouched, create an untracked `settings.local.json` beside it: it overrides `settings.json`, and edits are then written to it alone.
 
@@ -342,7 +425,7 @@ cswap config path                         # where settings.json lives
 
 </details>
 
-### Backup and migration
+#### Backup and migration
 
 Move account data between machines or back it up:
 
@@ -358,7 +441,7 @@ The export file is plaintext JSON and, by default, carries only each account's o
 
 If an imported account is the one you're currently logged in as, activate the imported credentials with `cswap switch N --force` (a plain `switch` to the current account is a safe no-op and won't touch the import).
 
-### Share usage readings between machines
+#### Share usage readings between machines
 
 Machines that hold the same accounts can end up sharing one usage-endpoint rate limit, so their polling adds up (this is the limit on how often usage can be read, not your subscription quota). `import-usage` lets one machine poll and hand its readings to the others:
 
@@ -375,7 +458,7 @@ The input is `cswap list --json` output. Each row with `usageStatus: "ok"` is ma
 
 </details>
 
-### JSON output for scripting
+#### JSON output for scripting
 
 Add `--json` to `list`, `status`, or `switch` to emit a single machine-readable JSON object on stdout (human-readable notices go to stderr). Useful for scripting auto-swap and quota tracking.
 
@@ -409,7 +492,7 @@ Every payload carries a `schemaVersion` (currently `1`); on a handled error stdo
 
 Every optional field (usage age, last-known usage, fetch errors, pace, login expiry, …) is listed in [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md).
 
-### Add an account from a raw token or API key
+#### Add an account from a raw token or API key
 
 Register a long-lived setup-token (from `claude setup-token`) or a Console API key (`sk-ant-api03-...` workspace key, `sk-ant-usr-...` personal key, or a service-account key) directly, without the browser login — useful on headless servers or when receiving a token from another machine. The token type is auto-detected:
 
@@ -436,7 +519,7 @@ A claude.ai session key (`sk-ant-sid...`, the browser's `sessionKey` cookie) is 
 
 **Note:** Third-party providers configured through `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` are not managed or switched; those exported variables stay in effect after a switch, so unset them to use the swapped account.
 
-## Documentation
+### Documentation
 
 - [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md) — the exact auto-switch rules: hysteresis margins, landing rules, per-account thresholds and tiers, polling cadence. Read it to find out why it did or didn't switch.
 - [docs/session-mode.md](https://github.com/realiti4/claude-swap/blob/main/docs/session-mode.md) — how `cswap run` works: session profiles, what is shared from `~/.claude`, chat history, MCP servers, tokens, and what waits for a running session. Read it when a session behaves differently from your normal Claude Code.
@@ -446,7 +529,7 @@ A claude.ai session key (`sk-ant-sid...`, the browser's `sessionKey` cookie) is 
 
 `cswap --help` and `cswap <command> --help` document every flag.
 
-## Uninstall
+### Uninstall
 
 Remove all data:
 
@@ -462,15 +545,15 @@ uv tool uninstall claude-swap
 pipx uninstall claude-swap
 ```
 
-## Requirements
+### Requirements
 
 - Python 3.12+
 - Claude Code installed and logged in
 
-## Contributing
+### Contributing
 
 [CONTRIBUTING.md](https://github.com/realiti4/claude-swap/blob/main/CONTRIBUTING.md) covers running from source, debugging, the tests and what a pull request should look like.
 
-## License
+### License
 
 MIT
