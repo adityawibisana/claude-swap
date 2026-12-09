@@ -55,7 +55,9 @@ const demoBackend = () => {
         case "signin_start": await wait(500); return "https://claude.ai/oauth/authorize?code=true&client_id=demo&state=demo";
         case "signin_code": await wait(600); return 5;
         case "add_current": return 1;
-        case "open_terminal": return accounts.find((a) => a.number === args.number).email;
+        case "open_terminal":
+        case "open_vscode": return accounts.find((a) => a.number === args.number).email;
+        case "pick_folder": return args.start || "~/projects/demo";
         default: return null;
       }
     },
@@ -74,6 +76,7 @@ const pct = (w) => (w && w.utilization != null ? Math.round(w.utilization) : nul
 const color = (u) => (u == null ? "var(--line-2)" : u >= 90 ? "var(--hot)" : u >= 70 ? "var(--amber)" : "var(--blue)");
 const icon = {
   term: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8l4 4-4 4M12 17h7"/></svg>',
+  code: '<img src="vscode.svg" alt="" width="18" height="18">',
   more: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>',
   plus: '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" style="fill:none;stroke:currentColor;stroke-width:2.4"><path d="M12 5v14M5 12h14"/></svg>',
 };
@@ -198,7 +201,8 @@ function card(a) {
     <div class="head"><div><div class="email">${esc(a.email)}</div><div class="meta">${metaBits}</div></div><span class="tag ${tagClass}">${tagText}</span></div>
     ${body}
     <div class="foot">${main}
-      <button class="icon-btn" data-act="term" data-n="${a.number}" aria-label="Open Claude Code as ${esc(a.email)}" title="Open Claude Code as this account">${icon.term}</button>
+      <button class="icon-btn" data-act="term" data-n="${a.number}" aria-label="Open Claude Code as ${esc(a.email)}" title="Open Claude Code in a terminal as this account">${icon.term}</button>
+      <button class="icon-btn" data-act="vscode" data-n="${a.number}" aria-label="Open VS Code as ${esc(a.email)}" title="Open a VS Code window as this account">${icon.code}</button>
       <div class="menu"><button class="icon-btn" data-act="menu" data-n="${a.number}" aria-label="More for ${esc(a.email)}" aria-expanded="${openMenu === a.number}">${icon.more}</button>${menu}</div>
     </div>
   </article>`;
@@ -298,23 +302,40 @@ function nowLine(s) {
 
 function viewSessions() {
   const usable = snap.accounts.filter((a) => a.status === "ok" || a.status === "inference-only");
-  return `<header class="top"><div><h1>Sessions</h1><p class="sub">Run two accounts at once. A session opens Claude Code in a new terminal as the account you pick. Everything else stays on the active account.</p></div></header>
+  return `<header class="top"><div><h1>Sessions</h1><p class="sub">Run two accounts at once. A session opens Claude Code in a new terminal, or a VS Code window, as the account you pick. Everything else stays on the active account.</p></div></header>
     <section class="panel">
       <div class="cols" style="gap:14px;align-items:end">
         <div class="field" style="margin:0"><label for="s-acct" style="display:block;margin-bottom:4px">Account</label>
           <select id="s-acct">${usable.map((a) => `<option value="${a.number}">${esc(a.email)}${a.active ? " (active)" : ""}</option>`).join("")}</select></div>
         <div class="field" style="margin:0"><label for="s-dir" style="display:block;margin-bottom:4px">Folder</label>
-          <input id="s-dir" type="text" placeholder="Your home folder" value="${esc(localStorageGet("cswap.folder") || "")}"></div>
+          <div class="row" style="gap:8px;flex-wrap:nowrap"><input id="s-dir" type="text" placeholder="Your home folder" value="${esc(localStorageGet("cswap.folder") || "")}" style="flex:1;min-width:0">
+          <button class="btn" data-act="browse">Browse…</button></div></div>
       </div>
-      <div class="row" style="margin-top:14px"><button class="btn primary" data-act="session" ${usable.length ? "" : "disabled"}>Open Claude Code in a terminal</button></div>
+      <div class="row" style="margin-top:14px"><button class="btn primary" data-act="session" ${usable.length ? "" : "disabled"}>Open Claude Code in a terminal</button>
+        <button class="btn" data-act="session-code" ${usable.length ? "" : "disabled"}>Open VS Code</button></div>
     </section>
     <section class="panel"><h2>How it works</h2>
       <ul style="margin:0;padding-left:20px;color:var(--mute)">
         <li>Each account gets its own Claude Code profile, so its sign-in never touches your main one.</li>
         <li>Picking the active account just opens plain Claude Code.</li>
+        <li>VS Code for another account runs as a separate VS Code with its own windows. It shares your extensions and starts with a copy of your settings.</li>
         <li>If a session renews its sign-in, claude-swap takes the newer one back before it uses that account again.</li>
       </ul></section>`;
 }
+
+/** Ask for a folder, starting at the last one used. Null when cancelled. */
+async function pickFolder() {
+  try {
+    const folder = await call("pick_folder", { start: localStorageGet("cswap.folder") || null });
+    if (folder) localStorageSet("cswap.folder", folder);
+    return folder || null;
+  } catch (e) {
+    toast(String(e), true);
+    return null;
+  }
+}
+
+const opened = { open_terminal: (e) => `Opened Claude Code as ${e}.`, open_vscode: (e) => `Opened VS Code as ${e}.` };
 
 function localStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
@@ -451,8 +472,18 @@ document.addEventListener("click", async (ev) => {
     }
     case "signin": addTab = "signin"; signinLink = null; addDialog(); break;
     case "term":
-      await act(call("open_terminal", { number: n, folder: null }), (e) => `Opened Claude Code as ${e}.`);
+    case "vscode": {
+      const folder = await pickFolder();
+      if (!folder) break;
+      const cmd = el.dataset.act === "term" ? "open_terminal" : "open_vscode";
+      await act(call(cmd, { number: n, folder }), opened[cmd]);
       break;
+    }
+    case "browse": {
+      const folder = await pickFolder();
+      if (folder) $("#s-dir").value = folder;
+      break;
+    }
     case "menu": openMenu = openMenu === n ? null : n; render(); break;
     case "rename": openMenu = null; render(); renameDialog(byNumber(n)); break;
     case "pause": { openMenu = null; const a = byNumber(n); await act(call("set_disabled", { number: n, disabled: !a.disabled })); break; }
@@ -461,10 +492,12 @@ document.addEventListener("click", async (ev) => {
     case "auto-toggle": await saveSettings({ autoEnabled: !snap.settings.autoEnabled }); break;
     case "strategy": await saveSettings({ strategy: el.dataset.v }); break;
     case "rotate": { const a = byNumber(n); await act(call("set_disabled", { number: n, disabled: !a.disabled })); break; }
-    case "session": {
+    case "session":
+    case "session-code": {
       const folder = $("#s-dir").value.trim();
       localStorageSet("cswap.folder", folder);
-      await act(call("open_terminal", { number: Number($("#s-acct").value), folder: folder || null }), (e) => `Opened Claude Code as ${e}.`);
+      const cmd = el.dataset.act === "session" ? "open_terminal" : "open_vscode";
+      await act(call(cmd, { number: Number($("#s-acct").value), folder: folder || null }), opened[cmd]);
       break;
     }
   }

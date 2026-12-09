@@ -12,6 +12,15 @@
 //!   slot's credential written back to the profile.
 //! - The account Claude Code already uses by default gets a plain `claude`,
 //!   never a second profile.
+//!
+//! A VS Code window works the same way: the Claude Code extension reads
+//! `CLAUDE_CONFIG_DIR` from its extension host's environment (read in
+//! extension 2.1.337), and VS Code gives a window opened by its `code`
+//! command that command's environment (read in VS Code b26542a094,
+//! `userEnv` in `mainImpl.js` and `preload.js`). A VS Code that the command
+//! starts keeps that environment for every later window, so a profile's
+//! windows run in an instance of their own, on `--user-data-dir` inside the
+//! profile. Extensions stay shared; settings and keybindings are copied once.
 
 use crate::{
     core::Core,
@@ -106,6 +115,100 @@ pub fn open_terminal(core: &Core, n: u32, folder: Option<PathBuf>) -> Result<Str
     Ok(account.email.clone())
 }
 
+/// Open a VS Code window on `folder` whose Claude Code extension runs as
+/// slot `n`.
+pub fn open_vscode(core: &Core, n: u32, folder: Option<PathBuf>) -> Result<String> {
+    let snap = core.snapshot(false)?;
+    let account = snap
+        .accounts
+        .iter()
+        .find(|a| a.number == n)
+        .ok_or_else(|| msg(format!("There is no account {n}.")))?;
+    let code = find_code(&core.paths.home)
+        .ok_or_else(|| msg("VS Code's `code` command wasn't found. Install VS Code and try again."))?;
+    let cwd = folder.filter(|f| f.is_dir()).unwrap_or_else(|| core.paths.home.clone());
+    let mut cmd = std::process::Command::new(&code);
+    cmd.arg("--new-window");
+    if account.active {
+        cmd.env_remove("CLAUDE_CONFIG_DIR").env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR");
+    } else {
+        let profile = prepare_profile(core, n)?;
+        let data = profile.join("vscode");
+        seed_vscode_user(&vscode_user_dir(&core.paths.home), &data.join("User"));
+        for name in dropped_env() {
+            cmd.env_remove(name);
+        }
+        cmd.env("CLAUDE_CONFIG_DIR", &profile).arg("--user-data-dir").arg(&data);
+    }
+    cmd.arg(&cwd).current_dir(&cwd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().ctx(|| "could not start VS Code".into())?;
+    let how = if account.active { "as the default login" } else { "in its own profile" };
+    core.log(format!("Opened VS Code for {} {how} in {}", account.email, cwd.display()), "You");
+    Ok(account.email.clone())
+}
+
+/// Find VS Code's `code` command. Desktop apps on macOS start with a short
+/// PATH, so the usual install folders are searched too.
+fn find_code(home: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "code.cmd" } else { "code" };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if cfg!(windows) {
+        dirs.push(home.join("AppData").join("Local").join("Programs").join("Microsoft VS Code").join("bin"));
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(pf).join("Microsoft VS Code").join("bin"));
+        }
+    } else {
+        let app = "Visual Studio Code.app/Contents/Resources/app/bin";
+        dirs.extend([
+            PathBuf::from("/Applications").join(app),
+            home.join("Applications").join(app),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/snap/bin"),
+        ]);
+    }
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// VS Code's own `User` folder, where its settings live.
+fn vscode_user_dir(home: &Path) -> PathBuf {
+    if cfg!(windows) {
+        home.join("AppData").join("Roaming").join("Code").join("User")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support").join("Code").join("User")
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("Code")
+            .join("User")
+    }
+}
+
+/// Copy the person's VS Code settings and keybindings into a profile's own
+/// `User` folder, once: a file already there is the profile's and is kept.
+fn seed_vscode_user(from: &Path, to: &Path) {
+    if std::fs::create_dir_all(to).is_err() {
+        return;
+    }
+    for name in ["settings.json", "keybindings.json"] {
+        let (src, dst) = (from.join(name), to.join(name));
+        if src.is_file() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+}
+
 #[cfg_attr(windows, allow(dead_code))]
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -189,5 +292,37 @@ fn set_env(cmd: &mut std::process::Command, profile: Option<&Path>) {
     } else {
         cmd.env_remove("CLAUDE_CONFIG_DIR");
         cmd.env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeding_copies_once_and_keeps_the_profiles_own_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (from, to) = (tmp.path().join("main"), tmp.path().join("profile").join("User"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("settings.json"), "{\"a\":1}").unwrap();
+        std::fs::write(from.join("keybindings.json"), "[]").unwrap();
+
+        seed_vscode_user(&from, &to);
+        assert_eq!(std::fs::read_to_string(to.join("settings.json")).unwrap(), "{\"a\":1}");
+        assert_eq!(std::fs::read_to_string(to.join("keybindings.json")).unwrap(), "[]");
+
+        std::fs::write(to.join("settings.json"), "{\"mine\":true}").unwrap();
+        std::fs::write(from.join("settings.json"), "{\"a\":2}").unwrap();
+        seed_vscode_user(&from, &to);
+        assert_eq!(std::fs::read_to_string(to.join("settings.json")).unwrap(), "{\"mine\":true}");
+    }
+
+    #[test]
+    fn seeding_without_vscode_settings_leaves_an_empty_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let to = tmp.path().join("User");
+        seed_vscode_user(&tmp.path().join("missing"), &to);
+        assert!(to.is_dir());
+        assert!(std::fs::read_dir(&to).unwrap().next().is_none());
     }
 }

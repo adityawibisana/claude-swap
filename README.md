@@ -42,7 +42,7 @@ Click **Add account**, open the link in a private window, sign in, paste the cod
 
 ### Two accounts at once
 
-**Sessions** opens Claude Code in a new terminal as any saved account, in the folder you choose, while everything else keeps using the active one. Each session gets its own profile, so it never touches your main login.
+**Sessions** opens Claude Code in a new terminal, or a VS Code window, as any saved account, in the folder you pick, while everything else keeps using the active one. Each session gets its own profile, so it never touches your main login. The terminal and VS Code buttons on each account card do the same.
 
 ### Lives in the tray
 

@@ -27,6 +27,7 @@ use tauri::{
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt;
 
 struct App {
     core: Arc<Core>,
@@ -119,6 +120,32 @@ async fn open_terminal(state: State<'_, App>, number: u32, folder: Option<String
     let core = state.core.clone();
     let folder = folder.filter(|f| !f.trim().is_empty()).map(PathBuf::from);
     blocking(move || session::open_terminal(&core, number, folder)).await
+}
+
+#[tauri::command]
+async fn open_vscode(state: State<'_, App>, number: u32, folder: Option<String>) -> Cmd<String> {
+    let core = state.core.clone();
+    let folder = folder.filter(|f| !f.trim().is_empty()).map(PathBuf::from);
+    blocking(move || session::open_vscode(&core, number, folder)).await
+}
+
+/// Ask for a folder with the system's own picker, starting at `start`.
+/// `None` when the person cancels.
+#[tauri::command]
+async fn pick_folder(app: AppHandle, start: Option<String>) -> Cmd<Option<String>> {
+    let mut dialog = app.dialog().file().set_title("Choose the folder to open");
+    if let Some(dir) = start.map(PathBuf::from).filter(|d| d.is_dir()) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_folder())
+        .await
+        .map_err(|e| e.to_string())?;
+    picked
+        .map(|p| p.into_path().map(|p| p.to_string_lossy().into_owned()).map_err(|e| e.to_string()))
+        .transpose()
 }
 
 /// Start `claude auth login` in a scratch profile and return its link.
@@ -357,6 +384,7 @@ fn main() {
         }
     };
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(App {
             core,
             signin: Mutex::new(None),
@@ -371,6 +399,8 @@ fn main() {
             set_disabled,
             set_settings,
             open_terminal,
+            open_vscode,
+            pick_folder,
             signin_start,
             signin_code,
             signin_cancel,
