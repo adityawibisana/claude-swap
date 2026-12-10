@@ -26,7 +26,7 @@ const demoBackend = () => {
   ];
   accounts[0].windows.push(win("model:fable", "Fable 7d", 15, 58 * H));
   let active = 1;
-  let settings = { autoEnabled: true, strategy: "best", threshold: 90, weeklyThreshold: 97, cooldownSecs: 300, pollSecs: 60 };
+  let settings = { autoEnabled: true, strategy: "best", threshold: 90, weeklyThreshold: 97, cooldownSecs: 300, pollSecs: 180 };
   const log = [
     { at: now - 2 * 60e3, text: "Switched personal@example.com → work@example.com", by: "Auto-switch" },
     { at: now - 95 * 60e3, text: "Saved team@example.org as account 3", by: "You" },
@@ -275,8 +275,9 @@ function viewAuto() {
         ${slider("wk", "Weekly line", s.weeklyThreshold, 40, 100, "Weekly and per-model windows can run higher before switching.")}
         <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px">
           ${select("cool", "Wait after a switch", String(s.cooldownSecs), [["120", "2 minutes"], ["300", "5 minutes"], ["600", "10 minutes"], ["1800", "30 minutes"]])}
-          ${select("poll", "Check every", String(s.pollSecs), [["30", "30 seconds"], ["60", "1 minute"], ["120", "2 minutes"], ["300", "5 minutes"]])}
-        </div></section>
+          ${select("poll", "Check every", String(s.pollSecs), [["180", "3 minutes"], ["300", "5 minutes"], ["600", "10 minutes"], ["900", "15 minutes"]])}
+        </div>
+        <p class="meta">Checking more often gets usage checks rate-limited. Near a switch line, the active account is checked every minute for a short while.</p></section>
     </div>
     <section class="panel"><h2>Accounts in rotation</h2><p class="meta" style="margin:-4px 0 10px">An account left out keeps its sign-in, and you can still switch to it yourself.</p>
       <div class="scroll"><table><thead><tr><th>Account</th><th>Now</th><th style="text-align:right">In rotation</th></tr></thead><tbody>

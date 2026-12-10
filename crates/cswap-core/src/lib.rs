@@ -13,6 +13,7 @@ pub mod live;
 pub mod lock;
 pub mod oauth;
 pub mod paths;
+pub mod poll;
 pub mod session;
 pub mod settings;
 pub mod signin;

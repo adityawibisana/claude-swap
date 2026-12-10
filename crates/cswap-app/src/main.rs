@@ -344,16 +344,19 @@ fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
-/// Keeps usage fresh while the window is closed, and runs auto-switch.
+/// Keeps usage fresh while the window is closed, and runs auto-switch. Each
+/// pass only asks for the usage that `cswap_core::poll` says is due. After a
+/// tick that could not switch, the next one waits for `poll_secs`.
 fn background(app: AppHandle) {
     let core = app.state::<App>().core.clone();
-    let mut last_tick: Option<Instant> = None;
+    let mut stuck_since: Option<Instant> = None;
     loop {
         let settings = core.settings();
-        let due = last_tick.is_none_or(|t| t.elapsed() >= Duration::from_secs(settings.poll_secs));
+        let due = stuck_since.is_none_or(|t| t.elapsed() >= Duration::from_secs(settings.poll_secs));
         if settings.auto_enabled && due {
-            last_tick = Some(Instant::now());
             let event = autoswitch::tick(&core);
+            let stuck = matches!(event, AutoEvent::Blocked { .. } | AutoEvent::Error { .. });
+            stuck_since = stuck.then(Instant::now);
             match &event {
                 AutoEvent::Switched { reason, .. } => {
                     let _ = app.emit("notice", format!("Auto-switch: {reason}"));
@@ -364,7 +367,7 @@ fn background(app: AppHandle) {
                 _ => {}
             }
             let _ = app.emit("auto", &event);
-        } else if !settings.auto_enabled {
+        } else {
             core.collect_usage();
         }
         if let Ok(snap) = core.snapshot(false) {

@@ -21,6 +21,7 @@ use crate::{
     lock::{CredentialsLock, DirLock, FileLock, CONFIG_STALE, DEFAULT_TIMEOUT},
     oauth::{self, Profile, Refresh, UsageError, UsageReading, Window},
     paths::Paths,
+    poll::{Pace, ERROR_BACKOFF},
     settings::{self, LogEntry, Settings, State, LOG_KEEP},
     store::{timestamp, AccountRecord, Sequence, Store, Vault},
 };
@@ -57,17 +58,11 @@ impl Api for HttpApi {
     }
 }
 
-const ACTIVE_POLL: Duration = Duration::from_secs(60);
-const IDLE_POLL: Duration = Duration::from_secs(300);
-const ERROR_BACKOFF: Duration = Duration::from_secs(120);
-const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(300);
-
 #[derive(Default)]
 struct UsageEntry {
     reading: Option<UsageReading>,
-    fetched_at: Option<Instant>,
     error: Option<String>,
-    next_due: Option<Instant>,
+    pace: Pace,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -307,7 +302,7 @@ impl Core {
                 seven_day: reading.as_ref().and_then(|r| r.get("seven_day").cloned()),
                 windows,
                 usage_error: entry.and_then(|e| e.error.clone()),
-                usage_age_secs: entry.and_then(|e| e.fetched_at).map(|t| t.elapsed().as_secs()),
+                usage_age_secs: entry.and_then(|e| e.pace.fetched_at()).map(|t| t.elapsed().as_secs()),
             });
         }
         drop(usage);
@@ -330,30 +325,23 @@ impl Core {
 
     fn due(&self, n: u32) -> bool {
         let usage = self.usage.lock().unwrap();
-        match usage.get(&n).and_then(|e| e.next_due) {
-            Some(at) => Instant::now() >= at,
-            None => true,
-        }
+        usage.get(&n).is_none_or(|e| e.pace.due(Instant::now()))
     }
 
-    fn record_usage(&self, n: u32, result: std::result::Result<UsageReading, UsageError>, poll: Duration) {
+    fn record_usage(&self, n: u32, result: std::result::Result<UsageReading, UsageError>, active: bool) {
+        let settings = self.settings();
+        let now = Instant::now();
         let mut usage = self.usage.lock().unwrap();
         let entry = usage.entry(n).or_default();
         match result {
             Ok(reading) => {
+                entry.pace.succeeded(now, entry.reading.as_ref(), &reading, active, &settings);
                 entry.reading = Some(reading);
-                entry.fetched_at = Some(Instant::now());
                 entry.error = None;
-                entry.next_due = Some(Instant::now() + poll);
             }
             Err(e) => {
-                let wait = match &e {
-                    UsageError::RateLimited(Some(secs)) => Duration::from_secs((*secs).clamp(60, 3600)),
-                    UsageError::RateLimited(None) => RATE_LIMIT_BACKOFF,
-                    _ => ERROR_BACKOFF,
-                };
+                entry.pace.failed(now, &e);
                 entry.error = Some(e.describe());
-                entry.next_due = Some(Instant::now() + wait);
             }
         }
     }
@@ -362,15 +350,16 @@ impl Core {
         let mut usage = self.usage.lock().unwrap();
         let entry = usage.entry(n).or_default();
         entry.error = Some(text.to_string());
-        entry.next_due = Some(Instant::now() + retry);
+        entry.pace.wait(Instant::now(), retry);
     }
 
-    /// Ask for a fresh reading of these slots on the next collection.
+    /// Ask for a fresh reading of these slots as soon as their request budget
+    /// allows (`Pace::hurry`).
     pub fn invalidate_usage(&self, slots: &[u32]) {
         let mut usage = self.usage.lock().unwrap();
         for n in slots {
             if let Some(e) = usage.get_mut(n) {
-                e.next_due = None;
+                e.pace.hurry(Instant::now());
             }
         }
     }
@@ -410,7 +399,7 @@ impl Core {
                     if let Some(token) = o.access_token.as_deref().filter(|_| !cred::is_expired(&o)) {
                         let result = self.api.usage(token);
                         network_ok = !matches!(result, Err(UsageError::Network));
-                        self.record_usage(n, result, ACTIVE_POLL);
+                        self.record_usage(n, result, true);
                     } else {
                         self.note_usage_error(n, "waiting for Claude Code to renew its sign-in", ERROR_BACKOFF);
                     }
@@ -460,7 +449,7 @@ impl Core {
             if matches!(result, Err(UsageError::Network)) {
                 network_ok = false;
             }
-            self.record_usage(n, result, IDLE_POLL);
+            self.record_usage(n, result, false);
         }
         Ok(())
     }

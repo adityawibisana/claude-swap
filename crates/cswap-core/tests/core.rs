@@ -29,6 +29,8 @@ struct FakeState {
     refreshes: Vec<String>,
     dead_refresh: bool,
     offline: bool,
+    rate_limited: bool,
+    usage_calls: usize,
 }
 
 #[derive(Clone, Default)]
@@ -50,9 +52,13 @@ impl Api for Fake {
         )
     }
     fn usage(&self, token: &str) -> Result<UsageReading, UsageError> {
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
+        s.usage_calls += 1;
         if s.offline {
             return Err(UsageError::Network);
+        }
+        if s.rate_limited {
+            return Err(UsageError::RateLimited(Some(0)));
         }
         let u = s.usage.get(token).copied().ok_or(UsageError::Unauthorized)?;
         Ok(UsageReading {
@@ -386,7 +392,7 @@ fn auto_switch_moves_off_a_hot_account() {
     assert!(matches!(autoswitch::tick(&core), autoswitch::Event::Hold { .. }));
     // Now b runs hot; a has room.
     h.knows("b", "b@example.com", 95.0);
-    core.invalidate_usage(&[1, 2]);
+    let core = h.core(); // A restarted app has no readings, so it asks again.
     match autoswitch::tick(&core) {
         autoswitch::Event::Switched { to, .. } => assert_eq!(to, 1),
         other => panic!("expected a switch, got {other:?}"),
@@ -394,9 +400,31 @@ fn auto_switch_moves_off_a_hot_account() {
     assert_eq!(h.live_email(), "a@example.com");
     // Cooldown: even if a is hot now, it holds.
     h.knows("a", "a@example.com", 96.0);
-    core.invalidate_usage(&[1, 2]);
+    let core = h.core();
     assert!(matches!(autoswitch::tick(&core), autoswitch::Event::Hold { .. } | autoswitch::Event::Blocked { .. }));
     assert_eq!(h.live_email(), "a@example.com");
+}
+
+#[test]
+fn switching_does_not_ask_again_during_a_rate_limit() {
+    let h = Home::new();
+    let core = two_accounts(&h);
+    h.fake.0.lock().unwrap().rate_limited = true;
+    core.collect_usage();
+    assert_eq!(h.fake.0.lock().unwrap().usage_calls, 2);
+    core.switch_to(1, "test").unwrap();
+    core.collect_usage();
+    assert_eq!(h.fake.0.lock().unwrap().usage_calls, 2);
+}
+
+#[test]
+fn a_saved_interval_below_the_floor_is_raised() {
+    let h = Home::new();
+    fs::create_dir_all(h.backup()).unwrap();
+    fs::write(h.backup().join("desktop-settings.json"), r#"{"pollSecs": 30}"#).unwrap();
+    let core = h.core();
+    assert_eq!(core.settings().poll_secs, 180);
+    assert_eq!(core.set_settings(Settings { poll_secs: 60, ..Settings::default() }).unwrap().poll_secs, 180);
 }
 
 #[test]

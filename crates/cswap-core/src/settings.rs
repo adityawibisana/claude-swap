@@ -6,6 +6,7 @@
 use crate::{
     error::{msg, Result},
     fsutil::{atomic_write, read_optional},
+    poll::{MAX_POLL_SECS, MIN_POLL_SECS},
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -30,6 +31,7 @@ pub struct Settings {
     /// Switch away when a weekly window reaches this percentage.
     pub weekly_threshold: f64,
     pub cooldown_secs: u64,
+    /// How often the active account's usage is asked for (see `poll`).
     pub poll_secs: u64,
 }
 
@@ -41,7 +43,7 @@ impl Default for Settings {
             threshold: 90.0,
             weekly_threshold: 97.0,
             cooldown_secs: 300,
-            poll_secs: 60,
+            poll_secs: MIN_POLL_SECS,
         }
     }
 }
@@ -51,7 +53,7 @@ impl Settings {
         self.threshold = self.threshold.clamp(40.0, 99.9);
         self.weekly_threshold = self.weekly_threshold.clamp(40.0, 100.0);
         self.cooldown_secs = self.cooldown_secs.clamp(30, 3600);
-        self.poll_secs = self.poll_secs.clamp(30, 900);
+        self.poll_secs = self.poll_secs.clamp(MIN_POLL_SECS, MAX_POLL_SECS);
         self
     }
 }
