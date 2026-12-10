@@ -50,10 +50,13 @@ Close the window and claude-swap keeps running in the system tray (the menu bar 
 
 ## Get it running
 
-There are no prebuilt downloads yet, so you build it once. You need:
+You need Claude Code installed (`claude` on your PATH) and signed in.
+
+**Windows:** download [`claude-swap.exe`](https://github.com/adityawibisana/claude-swap/releases/latest/download/claude-swap.exe) from the [latest release](https://github.com/adityawibisana/claude-swap/releases/latest) and run it. It's a single file with nothing to install. A new release is built every night the app has changed.
+
+**macOS, Linux, or to build it yourself**, you need:
 
 - [Rust](https://rustup.rs), installed with rustup: the first build fetches the version `rust-toolchain.toml` names
-- Claude Code installed (`claude` on your PATH) and signed in
 - On Linux: the WebKitGTK and tray libraries, for example on Ubuntu or Debian `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev`. Windows and macOS need nothing extra.
 
 Then:

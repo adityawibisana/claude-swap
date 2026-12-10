@@ -1,0 +1,160 @@
+name: Nightly desktop release
+
+# Every night: if the desktop app changed since the last release, bump the
+# minor version, update CHANGELOG.md, test and build claude-swap.exe and publish
+# it as the latest release.
+#
+# The release is created with the workflow's own token, and GitHub starts no
+# other workflow for that, so publish.yml (PyPI) does not run for it.
+#
+# Each action is pinned to a commit, as in publish.yml: this job can push to main.
+
+on:
+  schedule:
+    - cron: "0 17 * * *" # 00:00 UTC+7
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # What goes into the app. Changes elsewhere, such as the Python tool, neither
+  # cause a release nor appear in its changelog.
+  APP_PATHS: crates Cargo.toml Cargo.lock rust-toolchain.toml .cargo
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check for app changes since the last release
+        id: check
+        run: |
+          PREV=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          echo "prev=$PREV" >> "$GITHUB_OUTPUT"
+          if [ -z "$PREV" ]; then
+            echo "No previous release tag; releasing."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$PREV" HEAD -- $APP_PATHS; then
+            echo "No app changes since $PREV; nothing to release."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "The app changed since $PREV."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Pick the next version
+        id: version
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          CUR=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          if git rev-parse -q --verify "refs/tags/v$CUR" >/dev/null; then
+            IFS=. read -r MAJOR MINOR _ <<< "$CUR"
+            NEXT="$MAJOR.$((MINOR + 1)).0"
+          else
+            NEXT="$CUR" # Cargo.toml already holds an unreleased version
+          fi
+          if git rev-parse -q --verify "refs/tags/v$NEXT" >/dev/null; then
+            echo "::error::Tag v$NEXT already exists"
+            exit 1
+          fi
+          sed -i "0,/^version = \".*\"$/s//version = \"$NEXT\"/" Cargo.toml
+          echo "Releasing v$NEXT (Cargo.toml had $CUR)"
+          echo "next=$NEXT" >> "$GITHUB_OUTPUT"
+
+      - name: Write the changelog
+        if: steps.check.outputs.changed == 'true'
+        env:
+          PREV: ${{ steps.check.outputs.prev }}
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          RANGE=${PREV:+$PREV..}HEAD
+          git log --no-merges --format='- %s (%h)' "$RANGE" -- $APP_PATHS > "$RUNNER_TEMP/changes.md"
+          {
+            echo "# Changelog"
+            echo
+            echo "## v$NEXT - $(date -u +%Y-%m-%d)"
+            echo
+            cat "$RUNNER_TEMP/changes.md"
+            if [ -f CHANGELOG.md ]; then
+              echo
+              sed '1{/^# Changelog$/d}' CHANGELOG.md | sed '/./,$!d'
+            fi
+          } > "$RUNNER_TEMP/CHANGELOG.md"
+          mv "$RUNNER_TEMP/CHANGELOG.md" CHANGELOG.md
+          cat CHANGELOG.md
+
+      - name: Install the Rust version rust-toolchain.toml names
+        if: steps.check.outputs.changed == 'true'
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.check.outputs.changed == 'true'
+
+      - name: Test
+        if: steps.check.outputs.changed == 'true'
+        run: cargo test -p cswap-core
+
+      - name: Build
+        if: steps.check.outputs.changed == 'true'
+        run: cargo build --release -p cswap-app
+
+      - name: Commit, tag and push
+        if: steps.check.outputs.changed == 'true'
+        env:
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git commit -m "Release v$NEXT"
+          git tag -a "v$NEXT" -m "v$NEXT"
+          git push --atomic origin HEAD:main "refs/tags/v$NEXT"
+
+      - name: Publish the release
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT: ${{ steps.version.outputs.next }}
+        run: |
+          cp target/release/claude-swap.exe "$RUNNER_TEMP/claude-swap.exe"
+          SHA=$(sha256sum "$RUNNER_TEMP/claude-swap.exe" | cut -d' ' -f1)
+          {
+            echo "## Changes"
+            echo
+            cat "$RUNNER_TEMP/changes.md"
+            echo
+            echo "## Download"
+            echo
+            echo "Download **claude-swap.exe** below (Windows x64). It's a single file with nothing to install. It uses Microsoft Edge WebView2, which comes with Windows 10 and 11."
+            echo
+            echo "You need Claude Code installed and signed in. On macOS and Linux, build it yourself: see the [README](https://github.com/${GITHUB_REPOSITORY}#get-it-running)."
+            echo
+            echo "SHA-256 of \`claude-swap.exe\`:"
+            echo '```'
+            echo "$SHA"
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "v$NEXT" "$RUNNER_TEMP/claude-swap.exe" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "v$NEXT" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --latest \
+            --verify-tag
