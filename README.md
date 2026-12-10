@@ -52,7 +52,7 @@ Close the window and claude-swap keeps running in the system tray (the menu bar 
 
 There are no prebuilt downloads yet, so you build it once. You need:
 
-- [Rust](https://rustup.rs), current stable
+- [Rust](https://rustup.rs), installed with rustup: the first build fetches the version `rust-toolchain.toml` names
 - Claude Code installed (`claude` on your PATH) and signed in
 - On Linux: the WebKitGTK and tray libraries, for example on Ubuntu or Debian `sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev`. Windows and macOS need nothing extra.
 
@@ -85,7 +85,7 @@ claude-swap handles your sign-ins, so the port keeps the original's safety rules
 - **If a switch fails halfway, it is rolled back.**
 - **Your other settings are left alone.** A switch replaces the login and the account entry in Claude Code's config, and keeps everything else as it was.
 
-Saved accounts live where the CLI keeps them: `~/.claude-swap-backup` on macOS and Windows, `~/.local/share/claude-swap` on Linux. On macOS sign-ins are kept in the Keychain. The desktop app adds its own settings (`desktop-settings.json`) and session profiles (`desktop-sessions/`) next to them.
+Saved accounts live where the CLI keeps them: `~/.claude-swap-backup` on macOS and Windows, `~/.local/share/claude-swap` on Linux. On macOS sign-ins are kept in the Keychain. The desktop app adds its own settings (`desktop-settings.json`) and session profiles (`desktop-sessions/`, and `desktop-vscode/` on macOS) next to them.
 
 Run auto-switch in one place at a time: either the desktop app or `cswap auto`, not both.
 

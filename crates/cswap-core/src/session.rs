@@ -19,8 +19,9 @@
 //! command that command's environment (read in VS Code b26542a094,
 //! `userEnv` in `mainImpl.js` and `preload.js`). A VS Code that the command
 //! starts keeps that environment for every later window, so a profile's
-//! windows run in an instance of their own, on `--user-data-dir` inside the
-//! profile. Extensions stay shared; settings and keybindings are copied once.
+//! windows run in an instance of their own, on a `--user-data-dir` of the
+//! profile's own. Extensions stay shared; settings and keybindings are copied
+//! once.
 
 use crate::{
     core::Core,
@@ -32,10 +33,26 @@ use crate::{
     store::Vault,
 };
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 pub fn profile_dir(core: &Core, n: u32, email: &str) -> PathBuf {
     core.store.root.join("desktop-sessions").join(format!("{n}-{email}"))
+}
+
+/// The `--user-data-dir` of a profile's VS Code: inside the profile, except on
+/// macOS. There VS Code listens on a socket in that folder and exits with
+/// `listen EINVAL` when the socket's path is longer than 103 characters
+/// (measured with VS Code 1.149.0), which a profile named after an email
+/// easily reaches. So macOS uses a short name derived from the profile's.
+fn vscode_data_dir(root: &Path, profile: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        let name = profile.file_name().unwrap_or_default().to_string_lossy();
+        let digest = hex::encode(Sha256::digest(name.as_bytes()));
+        root.join("desktop-vscode").join(&digest[..8])
+    } else {
+        profile.join("vscode")
+    }
 }
 
 fn profile_key(dir: &Path) -> String {
@@ -133,7 +150,7 @@ pub fn open_vscode(core: &Core, n: u32, folder: Option<PathBuf>) -> Result<Strin
         cmd.env_remove("CLAUDE_CONFIG_DIR").env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR");
     } else {
         let profile = prepare_profile(core, n)?;
-        let data = profile.join("vscode");
+        let data = vscode_data_dir(&core.store.root, &profile);
         seed_vscode_user(&vscode_user_dir(&core.paths.home), &data.join("User"));
         for name in dropped_env() {
             cmd.env_remove(name);
@@ -298,6 +315,17 @@ fn set_env(cmd: &mut std::process::Command, profile: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vscode_socket_path_fits_whatever_the_email() {
+        let root = Path::new("/Users/a-rather-long-user-name/.claude-swap-backup");
+        let dir = |name: &str| vscode_data_dir(root, &root.join("desktop-sessions").join(name));
+        let long = dir("12-someone.with.a.long.name@a-long-company-name.example.com");
+        assert!(long.join("1.149-main.sock").as_os_str().len() <= 103);
+        assert_eq!(long, dir("12-someone.with.a.long.name@a-long-company-name.example.com"));
+        assert_ne!(long, dir("13-someone.with.a.long.name@a-long-company-name.example.com"));
+    }
 
     #[test]
     fn seeding_copies_once_and_keeps_the_profiles_own_files() {

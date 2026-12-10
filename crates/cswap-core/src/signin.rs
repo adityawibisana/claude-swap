@@ -75,6 +75,7 @@ pub fn command_for(program: &Path) -> Command {
     let is_batch = program
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = if is_batch {
         let mut c = Command::new("cmd");
         c.arg("/C").arg(program);

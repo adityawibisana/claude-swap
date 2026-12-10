@@ -431,6 +431,12 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("claude-swap failed to start")
         .run(|app, event| {
+            // Clicking the Dock icon, or opening the app again, brings back a
+            // window that was closed to the menu bar.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_window(app);
+            }
             // Dropping an unfinished sign-in stops its `claude auth login`
             // and removes its scratch folder.
             if let tauri::RunEvent::Exit = event {

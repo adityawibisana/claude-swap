@@ -1,0 +1,5 @@
+# The oldest Rust the locked dependencies build with (tauri-plugin-dialog and
+# tauri-plugin-fs need 1.94). rustup installs it on the first cargo command.
+[toolchain]
+channel = "1.94"
+profile = "minimal"
