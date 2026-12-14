@@ -239,6 +239,8 @@ fn switching_to_the_active_account_sets_the_name_back() {
     h.sign_in_live("a@example.com", &h.live_cred());
     core.switch_to(2, "test").unwrap();
     assert_eq!(h.live_email(), "b@example.com");
+    let log = core.snapshot(false).unwrap().log;
+    assert_eq!(log[0].text, "Set Claude Code's account name back to b@example.com");
 }
 
 #[test]

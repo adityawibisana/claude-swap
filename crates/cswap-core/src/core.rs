@@ -664,6 +664,7 @@ impl Core {
         let profile = if live_now == live_before { profile } else { None };
         let mut warning = None;
         let mut undo: Vec<Undo> = Vec::new();
+        let mut renamed = false;
 
         let result = (|| -> Result<SwitchOutcome> {
             // 1. Back up the outgoing login, only into the slot it belongs to.
@@ -696,6 +697,7 @@ impl Core {
                     if let Some(account) = self.store.read_oauth_account(target, &rec.email)? {
                         undo.push(Undo::LiveConfig(self.live.read_config_text()?));
                         self.live.write_oauth_account(&account)?;
+                        renamed = true;
                     }
                 }
                 return Ok(SwitchOutcome { from, to: target, email: rec.email.clone(), warning: warning.clone() });
@@ -752,7 +754,11 @@ impl Core {
             .and_then(|n| seq.record(n).map(|r| r.email.clone()))
             .map(|e| format!("{e} → "))
             .unwrap_or_default();
-        self.log(format!("Switched {from_text}{}", outcome.email), by);
+        if renamed {
+            self.log(format!("Set Claude Code's account name back to {}", outcome.email), by);
+        } else {
+            self.log(format!("Switched {from_text}{}", outcome.email), by);
+        }
         let mut touched = vec![target];
         touched.extend(outcome.from);
         self.invalidate_usage(&touched);
