@@ -197,6 +197,31 @@ fn switch_moves_login_and_keeps_the_rest_of_the_config() {
 }
 
 #[test]
+fn config_relabelled_by_a_running_claude_code_is_flagged() {
+    let h = Home::new();
+    let core = two_accounts(&h);
+    let snap = core.snapshot(false).unwrap();
+    assert_eq!(snap.stale_label_email, None);
+
+    // A Claude Code still on a's login rewrites oauthAccount; the credential stays b's.
+    let b_cred = h.live_cred();
+    h.sign_in_live("a@example.com", &b_cred);
+    let snap = core.snapshot(false).unwrap();
+    assert_eq!(snap.active, Some(2));
+    assert_eq!(snap.stale_label_email.as_deref(), Some("a@example.com"));
+    assert!(!snap.live_unsaved);
+
+    // A label naming no saved account is flagged too, not offered for saving.
+    h.sign_in_live("c@example.com", &b_cred);
+    let snap = core.snapshot(false).unwrap();
+    assert_eq!(snap.stale_label_email.as_deref(), Some("c@example.com"));
+    assert!(!snap.live_unsaved);
+
+    h.sign_in_live("B@example.com", &b_cred);
+    assert_eq!(core.snapshot(false).unwrap().stale_label_email, None);
+}
+
+#[test]
 fn outgoing_login_rotated_by_claude_code_is_saved_to_its_slot() {
     let h = Home::new();
     let core = two_accounts(&h);

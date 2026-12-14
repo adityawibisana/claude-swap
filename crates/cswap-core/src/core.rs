@@ -105,6 +105,12 @@ pub struct Snapshot {
     pub live_email: Option<String>,
     /// Claude Code is signed in to an account that has no slot yet.
     pub live_unsaved: bool,
+    /// The email the config names when the live credential belongs to
+    /// another slot. Claude Code (read in 2.1.322 and 2.1.332) can rewrite
+    /// `oauthAccount` at startup from the token that process holds, so a
+    /// Claude Code still running on the previous login relabels the config
+    /// after a switch. That process keeps its own login until it restarts.
+    pub stale_label_email: Option<String>,
     pub settings: Settings,
     pub log: Vec<LogEntry>,
     pub data_dir: String,
@@ -306,15 +312,22 @@ impl Core {
             });
         }
         drop(usage);
-        let live_unsaved = live_email
-            .as_deref()
-            .is_some_and(|e| seq.find(e, live_account.as_ref().and_then(|a| account_field(a, "organizationUuid")).as_deref()).is_none());
+        let stale_label_email = live_email.clone().filter(|e| {
+            active
+                .and_then(|n| seq.record(n))
+                .is_some_and(|rec| !same_email(&rec.email, e))
+        });
+        let live_unsaved = stale_label_email.is_none()
+            && live_email
+                .as_deref()
+                .is_some_and(|e| seq.find(e, live_account.as_ref().and_then(|a| account_field(a, "organizationUuid")).as_deref()).is_none());
         let state = self.state.lock().unwrap();
         Ok(Snapshot {
             accounts,
             active,
             live_email,
             live_unsaved,
+            stale_label_email,
             settings: self.settings(),
             log: state.log.clone(),
             data_dir: self.store.root.display().to_string(),
