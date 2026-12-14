@@ -197,28 +197,48 @@ fn switch_moves_login_and_keeps_the_rest_of_the_config() {
 }
 
 #[test]
-fn config_relabelled_by_a_running_claude_code_is_flagged() {
+fn config_naming_another_account_is_set_back_to_the_logins_owner() {
     let h = Home::new();
     let core = two_accounts(&h);
-    let snap = core.snapshot(false).unwrap();
-    assert_eq!(snap.stale_label_email, None);
+    assert_eq!(core.repair_label().unwrap(), None);
 
-    // A Claude Code still on a's login rewrites oauthAccount; the credential stays b's.
+    // The config is renamed to a while the login stays b's.
     let b_cred = h.live_cred();
     h.sign_in_live("a@example.com", &b_cred);
-    let snap = core.snapshot(false).unwrap();
-    assert_eq!(snap.active, Some(2));
-    assert_eq!(snap.stale_label_email.as_deref(), Some("a@example.com"));
-    assert!(!snap.live_unsaved);
+    let before = h.config();
+    assert_eq!(core.repair_label().unwrap().as_deref(), Some("b@example.com"));
+    assert_eq!(h.live_email(), "b@example.com");
+    assert_eq!(h.config()["oauthAccount"]["accountUuid"], "uuid-b@example.com");
+    assert_eq!(h.config()["projects"], before["projects"]);
+    assert_eq!(h.live_cred(), b_cred);
+    assert_eq!(core.repair_label().unwrap(), None);
 
-    // A label naming no saved account is flagged too, not offered for saving.
-    h.sign_in_live("c@example.com", &b_cred);
-    let snap = core.snapshot(false).unwrap();
-    assert_eq!(snap.stale_label_email.as_deref(), Some("c@example.com"));
-    assert!(!snap.live_unsaved);
+    // Renamed again and again: one log entry.
+    h.sign_in_live("a@example.com", &b_cred);
+    core.repair_label().unwrap();
+    h.sign_in_live("a@example.com", &b_cred);
+    core.repair_label().unwrap();
+    let log = core.snapshot(false).unwrap().log;
+    assert!(log[0].text.contains("named a@example.com while it uses b@example.com"));
+    assert_ne!(log[1].text, log[0].text);
+}
 
-    h.sign_in_live("B@example.com", &b_cred);
-    assert_eq!(core.snapshot(false).unwrap().stale_label_email, None);
+#[test]
+fn a_login_no_slot_holds_is_never_relabelled() {
+    let h = Home::new();
+    let core = two_accounts(&h);
+    h.sign_in_live("a@example.com", &credential("c", HOUR));
+    assert_eq!(core.repair_label().unwrap(), None);
+    assert_eq!(h.live_email(), "a@example.com");
+}
+
+#[test]
+fn switching_to_the_active_account_sets_the_name_back() {
+    let h = Home::new();
+    let core = two_accounts(&h);
+    h.sign_in_live("a@example.com", &h.live_cred());
+    core.switch_to(2, "test").unwrap();
+    assert_eq!(h.live_email(), "b@example.com");
 }
 
 #[test]

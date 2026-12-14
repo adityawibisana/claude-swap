@@ -105,12 +105,6 @@ pub struct Snapshot {
     pub live_email: Option<String>,
     /// Claude Code is signed in to an account that has no slot yet.
     pub live_unsaved: bool,
-    /// The email the config names when the live credential belongs to
-    /// another slot. Claude Code (read in 2.1.322 and 2.1.332) can rewrite
-    /// `oauthAccount` at startup from the token that process holds, so a
-    /// Claude Code still running on the previous login relabels the config
-    /// after a switch. That process keeps its own login until it restarts.
-    pub stale_label_email: Option<String>,
     pub settings: Settings,
     pub log: Vec<LogEntry>,
     pub data_dir: String,
@@ -254,6 +248,68 @@ impl Core {
         seq.active_account_number.filter(|n| seq.record(*n).is_some())
     }
 
+    /// The one slot whose stored refresh token is the live one.
+    fn slot_of_live_token(&self, seq: &Sequence, live_oauth: Option<&OAuth>) -> Option<u32> {
+        let rt = live_oauth?.refresh_token.as_deref()?;
+        let mut owners = seq.numbers().into_iter().filter(|n| {
+            let rec = seq.record(*n).unwrap();
+            self.stored_oauth(*n, &rec.email).and_then(|o| o.refresh_token).as_deref() == Some(rt)
+        });
+        let n = owners.next()?;
+        owners.next().is_none().then_some(n)
+    }
+
+    /// Put the account the live login belongs to back into the config's
+    /// `oauthAccount` when that names another account. Returns the email
+    /// written, `None` when nothing needed doing.
+    ///
+    /// Claude Code (2.1.341) shows the account `oauthAccount` names and does
+    /// not correct it from its login: `claude auth status` then reports one
+    /// account's email and `orgId` beside the other's
+    /// `storedLoginOrganizationUuid`, and a newly started process keeps the
+    /// wrong name.
+    ///
+    /// The owner is the one slot whose stored refresh token is the live one,
+    /// checked again under the switch locks. Only that slot's saved
+    /// `oauthAccount` is written, and nothing else in the config.
+    pub fn repair_label(&self) -> Result<Option<String>> {
+        if self.label_needs_repair(&self.store.load_or_default()?)?.is_none() {
+            return Ok(None);
+        }
+        let _locks = self.take_switch_locks()?;
+        let Some((n, email, label)) = self.label_needs_repair(&self.store.load_or_default()?)? else {
+            return Ok(None);
+        };
+        let Some(account) = self.store.read_oauth_account(n, &email)? else {
+            return Ok(None);
+        };
+        self.live.write_oauth_account(&account)?;
+        let text = match label {
+            Some(label) => format!("Claude Code's config named {label} while it uses {email}; corrected it"),
+            None => format!("Claude Code's config named no account while it uses {email}; corrected it"),
+        };
+        // Something that keeps writing the old name back is reported once, not every pass.
+        if self.state.lock().unwrap().log.first().is_none_or(|e| e.text != text) {
+            self.log(text, "Account check");
+        }
+        Ok(Some(email))
+    }
+
+    /// The slot the live login belongs to, its email and the name the config
+    /// gives instead, when the two differ.
+    fn label_needs_repair(&self, seq: &Sequence) -> Result<Option<(u32, String, Option<String>)>> {
+        let live_oauth = self.live.read_credential()?.as_deref().and_then(cred::parse);
+        let Some(n) = self.slot_of_live_token(seq, live_oauth.as_ref()) else {
+            return Ok(None);
+        };
+        let email = seq.record(n).unwrap().email.clone();
+        let label = self.live.read_oauth_account()?.as_ref().and_then(account_email);
+        if label.as_deref().is_some_and(|l| same_email(l, &email)) {
+            return Ok(None);
+        }
+        Ok(Some((n, email, label)))
+    }
+
     fn stored_oauth(&self, n: u32, email: &str) -> Option<OAuth> {
         self.store.read_credential(n, email).ok().flatten().as_deref().and_then(cred::parse)
     }
@@ -312,22 +368,15 @@ impl Core {
             });
         }
         drop(usage);
-        let stale_label_email = live_email.clone().filter(|e| {
-            active
-                .and_then(|n| seq.record(n))
-                .is_some_and(|rec| !same_email(&rec.email, e))
-        });
-        let live_unsaved = stale_label_email.is_none()
-            && live_email
-                .as_deref()
-                .is_some_and(|e| seq.find(e, live_account.as_ref().and_then(|a| account_field(a, "organizationUuid")).as_deref()).is_none());
+        let live_unsaved = live_email
+            .as_deref()
+            .is_some_and(|e| seq.find(e, live_account.as_ref().and_then(|a| account_field(a, "organizationUuid")).as_deref()).is_none());
         let state = self.state.lock().unwrap();
         Ok(Snapshot {
             accounts,
             active,
             live_email,
             live_unsaved,
-            stale_label_email,
             settings: self.settings(),
             log: state.log.clone(),
             data_dir: self.store.root.display().to_string(),
@@ -642,6 +691,13 @@ impl Core {
                 }
             }
             if from == Some(target) && seq.active_account_number == Some(target) {
+                // Already active: only the name in the config may need setting.
+                if !live_account.as_ref().and_then(account_email).is_some_and(|e| same_email(&e, &rec.email)) {
+                    if let Some(account) = self.store.read_oauth_account(target, &rec.email)? {
+                        undo.push(Undo::LiveConfig(self.live.read_config_text()?));
+                        self.live.write_oauth_account(&account)?;
+                    }
+                }
                 return Ok(SwitchOutcome { from, to: target, email: rec.email.clone(), warning: warning.clone() });
             }
 

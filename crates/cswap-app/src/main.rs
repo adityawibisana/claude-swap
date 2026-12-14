@@ -351,6 +351,9 @@ fn background(app: AppHandle) {
     let core = app.state::<App>().core.clone();
     let mut stuck_since: Option<Instant> = None;
     loop {
+        if let Err(e) = core.repair_label() {
+            eprintln!("could not check Claude Code's account name: {e}");
+        }
         let settings = core.settings();
         let due = stuck_since.is_none_or(|t| t.elapsed() >= Duration::from_secs(settings.poll_secs));
         if settings.auto_enabled && due {

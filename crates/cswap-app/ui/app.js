@@ -34,7 +34,7 @@ const demoBackend = () => {
   ];
   const snap = () => ({
     accounts: accounts.map((a) => ({ ...a, active: a.number === active, switchable: a.status === "ok" && a.number !== active })),
-    active, liveEmail: accounts.find((a) => a.number === active).email, liveUnsaved: false, staleLabelEmail: null, settings, log, dataDir: "~/.claude-swap-backup",
+    active, liveEmail: accounts.find((a) => a.number === active).email, liveUnsaved: false, settings, log, dataDir: "~/.claude-swap-backup",
   });
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   return {
@@ -240,8 +240,6 @@ function viewAccounts() {
     <div class="row">${others ? `<button class="btn" data-act="best">Switch to most quota left</button>` : ""}<button class="btn primary" data-act="add">${icon.plus}Add account</button></div></header>`;
   const unsaved = snap.liveUnsaved
     ? `<div class="notice"><span>Claude Code is signed in to <b>${esc(snap.liveEmail)}</b>, which isn't saved yet.</span><button class="btn primary" data-act="save-current">Save it</button></div>` : "";
-  const stale = snap.staleLabelEmail && active
-    ? `<div class="notice warn"><span>New Claude Code sessions use <b>${esc(active.email)}</b>, but a Claude Code that was already running is still on <b>${esc(snap.staleLabelEmail)}</b> and shows that name. Restart it, or in VS Code run <b>Developer: Reload Window</b>.</span></div>` : "";
   if (!snap.accounts.length) {
     return top + unsaved + `<section class="panel empty"><h2>Add your first account</h2>
       <p class="sub" style="margin:0 auto 18px">Save the account Claude Code is signed in to now, then sign in to the others. claude-swap keeps each sign-in and swaps them for you.</p>
@@ -249,7 +247,7 @@ function viewAccounts() {
   }
   const notSaved = !active && !snap.liveUnsaved && snap.liveEmail == null
     ? `<div class="notice warn">Claude Code is signed out. Pick an account below to sign it in.</div>` : "";
-  return top + unsaved + stale + notSaved + (active ? hero(active, s) : "") +
+  return top + unsaved + notSaved + (active ? hero(active, s) : "") +
     `<section aria-label="All accounts"><h2>All accounts</h2><div class="grid">${snap.accounts.map(card).join("")}</div></section>
      <section class="panel"><h2>Recent activity</h2>${logTable(snap.log)}</section>`;
 }
@@ -390,7 +388,7 @@ function addDialog() {
     </ol>
     <div class="end"><button class="btn" data-act="close">Cancel</button><button class="btn primary" data-act="signin-finish" ${signinLink ? "" : "disabled"}>Add account</button></div>`;
   } else {
-    const who = (snap?.staleLabelEmail && snap.accounts.find((a) => a.active)?.email) || snap?.liveEmail;
+    const who = snap?.liveEmail;
     body = who
       ? `<div class="panel" style="border:1px solid var(--line);padding:14px 16px"><b>${esc(who)}</b><div class="meta">Signed in to Claude Code on this computer${snap.liveUnsaved ? " · not saved yet" : " · already saved"}</div></div>
          <div><label for="alias"><b>Short name</b> <span class="meta">(optional)</span></label><input id="alias" type="text" placeholder="e.g. work" style="margin-top:8px"></div>
