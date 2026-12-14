@@ -72,6 +72,16 @@ impl Pace {
         self.fetched_at
     }
 
+    /// Inside the wait the server asked for after a 429.
+    pub fn limited(&self, now: Instant) -> bool {
+        self.limited_until.is_some_and(|t| now < t)
+    }
+
+    /// How long until the next request may be sent.
+    pub fn due_in(&self, now: Instant) -> Duration {
+        self.next_due.map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
     /// Plan the next request after a reading arrived.
     pub fn succeeded(
         &mut self,

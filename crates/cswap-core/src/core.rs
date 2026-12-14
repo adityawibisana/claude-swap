@@ -396,11 +396,13 @@ impl Core {
         usage.get(&n).is_none_or(|e| e.pace.due(Instant::now()))
     }
 
-    fn record_usage(&self, n: u32, result: std::result::Result<UsageReading, UsageError>, active: bool) {
+    fn record_usage(&self, n: u32, email: &str, result: std::result::Result<UsageReading, UsageError>, active: bool) {
         let settings = self.settings();
         let now = Instant::now();
         let mut usage = self.usage.lock().unwrap();
         let entry = usage.entry(n).or_default();
+        // A 429 that starts a block is logged once, not every refused check.
+        let mut blocked = None;
         match result {
             Ok(reading) => {
                 entry.pace.succeeded(now, entry.reading.as_ref(), &reading, active, &settings);
@@ -408,15 +410,31 @@ impl Core {
                 entry.error = None;
             }
             Err(e) => {
+                let was_limited = entry.pace.limited(now);
                 entry.pace.failed(now, &e);
                 entry.error = Some(e.describe());
+                if let UsageError::RateLimited(asked) = e {
+                    if !was_limited {
+                        blocked = Some((asked, entry.pace.due_in(now)));
+                    }
+                }
             }
         }
         let saved = entry.pace.save(now, cred::now_ms());
         drop(usage);
-        let mut state = self.state.lock().unwrap();
-        state.usage_pace.insert(n, saved);
-        self.save_state(&state);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.usage_pace.insert(n, saved);
+            self.save_state(&state);
+        }
+        if let Some((asked, wait)) = blocked {
+            let asked = asked.map_or("named no wait".to_string(), |s| format!("asked for {s}s"));
+            let minutes = wait.as_secs().div_ceil(60);
+            self.log(
+                format!("Usage checks for {email} were rate-limited (the server {asked}); next check in {minutes} min"),
+                "Usage check",
+            );
+        }
     }
 
     fn note_usage_error(&self, n: u32, text: &str, retry: Duration) {
@@ -472,7 +490,8 @@ impl Core {
                     if let Some(token) = o.access_token.as_deref().filter(|_| !cred::is_expired(&o)) {
                         let result = self.api.usage(token);
                         network_ok = !matches!(result, Err(UsageError::Network));
-                        self.record_usage(n, result, true);
+                        let email = seq.record(n).map(|r| r.email.clone()).unwrap_or_default();
+                        self.record_usage(n, &email, result, true);
                     } else {
                         self.note_usage_error(n, "waiting for Claude Code to renew its sign-in", ERROR_BACKOFF);
                     }
@@ -522,7 +541,7 @@ impl Core {
             if matches!(result, Err(UsageError::Network)) {
                 network_ok = false;
             }
-            self.record_usage(n, result, false);
+            self.record_usage(n, &email, result, false);
         }
         Ok(())
     }

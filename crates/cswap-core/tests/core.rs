@@ -360,6 +360,12 @@ fn a_relaunch_keeps_the_wait_after_a_rate_limit() {
     core.invalidate_usage(&[1, 2]);
     core.snapshot(true).unwrap();
     assert_eq!(h.fake.0.lock().unwrap().usage_calls, 2, "hurry keeps to the floor after a relaunch");
+    // Each block is logged once, with the account it belongs to.
+    let log = core.snapshot(false).unwrap().log;
+    let blocks: Vec<_> = log.iter().filter(|e| e.text.contains("rate-limited")).collect();
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks.iter().any(|e| e.text.starts_with("Usage checks for a@example.com") && e.by == "Usage check"));
+    assert!(blocks[0].text.ends_with("next check in 5 min"), "{}", blocks[0].text);
 }
 
 #[test]
