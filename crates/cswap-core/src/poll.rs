@@ -14,11 +14,16 @@
 //!   interval, so the total stays near 27 an hour.
 //! - After a 429 the server's wait is honoured, then the interval starts at
 //!   `LIMITED_POLL` and grows with each reading for an hour.
+//!
+//! The plan outlives the process (`SavedPace`, kept in `desktop-state.json`):
+//! a relaunch would otherwise ask for every account at once and forget a
+//! 429's wait, and a request sent inside that wait can renew the block.
 
 use crate::{
     oauth::{UsageError, UsageReading},
     settings::Settings,
 };
+use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
 /// The shortest "Check every" a user can choose, and the default.
@@ -120,6 +125,52 @@ impl Pace {
         let earliest = self.fetched_at.map(|t| t + MIN_POLL);
         // `None` sorts first: an account never read is due at once.
         self.next_due = self.next_due.min(earliest);
+    }
+}
+
+/// A `Pace` in wall-clock milliseconds since the Unix epoch, since an
+/// `Instant` means nothing to the next process. Urgent grants are not kept: a
+/// relaunch allows at most `URGENT_PER_HOUR` more in that hour.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SavedPace {
+    pub next_due_at: Option<i64>,
+    pub fetched_at: Option<i64>,
+    pub interval_secs: Option<u64>,
+    pub limited_until: Option<i64>,
+}
+
+impl Pace {
+    pub fn save(&self, now: Instant, now_ms: i64) -> SavedPace {
+        let ms = |t: Instant| -> i64 {
+            match t.checked_duration_since(now) {
+                Some(ahead) => now_ms.saturating_add(ahead.as_millis() as i64),
+                None => now_ms.saturating_sub(now.duration_since(t).as_millis() as i64),
+            }
+        };
+        SavedPace {
+            next_due_at: self.next_due.map(ms),
+            fetched_at: self.fetched_at.map(ms),
+            interval_secs: self.interval.map(|d| d.as_secs()),
+            limited_until: self.limited_until.map(ms),
+        }
+    }
+
+    pub fn restore(saved: &SavedPace, now: Instant, now_ms: i64) -> Self {
+        // A time too far back for this machine's `Instant` (before boot) is
+        // also too old to matter, except a fetch time: that one only keeps
+        // `hurry` from asking again within `MIN_POLL`, which it would allow.
+        let at = |ms: i64| -> Option<Instant> {
+            let d = Duration::from_millis(ms.abs_diff(now_ms));
+            if ms >= now_ms { now.checked_add(d) } else { now.checked_sub(d) }
+        };
+        Self {
+            next_due: saved.next_due_at.and_then(at),
+            fetched_at: saved.fetched_at.and_then(at),
+            interval: saved.interval_secs.map(Duration::from_secs),
+            limited_until: saved.limited_until.and_then(at),
+            urgent: Vec::new(),
+        }
     }
 }
 
@@ -232,6 +283,25 @@ mod tests {
         now += HOUR;
         p.succeeded(now, Some(&at(10.0)), &at(10.0), true, &s);
         assert_eq!(p.interval.unwrap().as_secs(), 180);
+    }
+
+    #[test]
+    fn a_saved_plan_keeps_the_wait_after_a_rate_limit() {
+        let now = Instant::now();
+        let mut p = Pace::default();
+        p.succeeded(now, None, &at(10.0), true, &auto());
+        p.failed(now + Duration::from_secs(60), &UsageError::RateLimited(Some(3600)));
+        let saved = p.save(now + Duration::from_secs(60), 1_000_000_000);
+        assert_eq!(saved.next_due_at, Some(1_000_000_000 + 4_500_000));
+        assert_eq!(saved.fetched_at, Some(1_000_000_000 - 60_000));
+        // A process started ten minutes later reads it back.
+        let later = Instant::now() + Duration::from_secs(600);
+        let mut q = Pace::restore(&saved, later, 1_000_600_000);
+        q.hurry(later);
+        assert!(!q.due(later + Duration::from_secs(3899)), "the 429's wait survives");
+        assert!(q.due(later + Duration::from_secs(3900)));
+        q.succeeded(later + Duration::from_secs(3900), None, &at(10.0), true, &auto());
+        assert_eq!(q.interval.unwrap().as_secs(), 360, "still slowed down after the wait");
     }
 
     #[test]

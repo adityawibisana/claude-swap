@@ -6,10 +6,10 @@
 use crate::{
     error::{msg, Result},
     fsutil::{atomic_write, read_optional},
-    poll::{MAX_POLL_SECS, MIN_POLL_SECS},
+    poll::{SavedPace, MAX_POLL_SECS, MIN_POLL_SECS},
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -74,6 +74,8 @@ pub struct State {
     pub dead: Vec<String>,
     pub last_switch_at: Option<i64>,
     pub log: Vec<LogEntry>,
+    /// Each slot's usage polling plan, so a relaunch keeps to it.
+    pub usage_pace: BTreeMap<u32, SavedPace>,
 }
 
 pub const LOG_KEEP: usize = 60;

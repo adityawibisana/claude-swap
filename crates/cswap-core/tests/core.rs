@@ -118,6 +118,15 @@ impl Home {
         Core::with(self.paths.clone(), store, Vault::Files, Box::new(self.fake.clone()))
     }
 
+    /// An app started once every saved usage plan has come due.
+    fn core_later(&self) -> Core {
+        let path = self.paths.backup_root().join("desktop-state.json");
+        let mut state: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        state["usagePace"] = json!({});
+        fs::write(&path, state.to_string()).unwrap();
+        self.core()
+    }
+
     fn sign_in_live(&self, email: &str, cred: &str) {
         fs::write(self.root.join(".claude/.credentials.json"), cred).unwrap();
         let mut config: Value = serde_json::from_str(&fs::read_to_string(self.root.join(".claude.json")).unwrap()).unwrap();
@@ -336,6 +345,24 @@ fn usage_is_collected_and_rationed() {
 }
 
 #[test]
+fn a_relaunch_keeps_the_wait_after_a_rate_limit() {
+    let h = Home::new();
+    let core = two_accounts(&h);
+    h.fake.0.lock().unwrap().rate_limited = true;
+    // Both accounts are asked for once and refused.
+    core.snapshot(true).unwrap();
+    assert_eq!(h.fake.0.lock().unwrap().usage_calls, 2);
+    drop(core);
+    // A relaunch goes on with the plan instead of asking for every account.
+    let core = h.core();
+    core.snapshot(true).unwrap();
+    assert_eq!(h.fake.0.lock().unwrap().usage_calls, 2);
+    core.invalidate_usage(&[1, 2]);
+    core.snapshot(true).unwrap();
+    assert_eq!(h.fake.0.lock().unwrap().usage_calls, 2, "hurry keeps to the floor after a relaunch");
+}
+
+#[test]
 fn expired_idle_slot_is_refreshed_once_and_successor_saved() {
     let h = Home::new();
     h.knows("a", "a@example.com", 50.0);
@@ -439,7 +466,7 @@ fn auto_switch_moves_off_a_hot_account() {
     assert!(matches!(autoswitch::tick(&core), autoswitch::Event::Hold { .. }));
     // Now b runs hot; a has room.
     h.knows("b", "b@example.com", 95.0);
-    let core = h.core(); // A restarted app has no readings, so it asks again.
+    let core = h.core_later(); // A restarted app has no readings, so it asks again.
     match autoswitch::tick(&core) {
         autoswitch::Event::Switched { to, .. } => assert_eq!(to, 1),
         other => panic!("expected a switch, got {other:?}"),
@@ -447,7 +474,7 @@ fn auto_switch_moves_off_a_hot_account() {
     assert_eq!(h.live_email(), "a@example.com");
     // Cooldown: even if a is hot now, it holds.
     h.knows("a", "a@example.com", 96.0);
-    let core = h.core();
+    let core = h.core_later();
     assert!(matches!(autoswitch::tick(&core), autoswitch::Event::Hold { .. } | autoswitch::Event::Blocked { .. }));
     assert_eq!(h.live_email(), "a@example.com");
 }

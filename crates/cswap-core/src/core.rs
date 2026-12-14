@@ -145,12 +145,18 @@ impl Core {
     pub fn with(paths: Paths, store: Store, vault: Vault, api: Box<dyn Api>) -> Self {
         let state: State = settings::load(&store.root.join("desktop-state.json"));
         let prefs: Settings = settings::load::<Settings>(&store.root.join("desktop-settings.json")).validated();
+        let (now, now_ms) = (Instant::now(), cred::now_ms());
+        let usage = state
+            .usage_pace
+            .iter()
+            .map(|(n, saved)| (*n, UsageEntry { pace: Pace::restore(saved, now, now_ms), ..Default::default() }))
+            .collect();
         Self {
             live: Live::new(paths.clone(), vault),
             paths,
             store,
             api,
-            usage: Mutex::new(HashMap::new()),
+            usage: Mutex::new(usage),
             collecting: AtomicBool::new(false),
             state: Mutex::new(state),
             settings: Mutex::new(prefs),
@@ -406,6 +412,11 @@ impl Core {
                 entry.error = Some(e.describe());
             }
         }
+        let saved = entry.pace.save(now, cred::now_ms());
+        drop(usage);
+        let mut state = self.state.lock().unwrap();
+        state.usage_pace.insert(n, saved);
+        self.save_state(&state);
     }
 
     fn note_usage_error(&self, n: u32, text: &str, retry: Duration) {
@@ -868,6 +879,7 @@ impl Core {
         self.store.save(&mut seq)?;
         self.set_dead(n, &rec.email, false);
         self.usage.lock().unwrap().remove(&n);
+        self.state.lock().unwrap().usage_pace.remove(&n); // saved by the log below
         self.log(format!("Removed {}", rec.email), "You");
         Ok(())
     }
