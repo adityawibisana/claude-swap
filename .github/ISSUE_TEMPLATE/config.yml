@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: 📖 Tips & how it works
-    url: https://github.com/realiti4/claude-swap#tips
-    about: Restart-after-switch behavior, macOS Keychain caching, and other common gotchas are covered in the README.
+  - name: 📖 How it works
+    url: https://github.com/adityawibisana/claude-swap#what-you-get
+    about: What the app does and how to use each part is covered in the README.
   - name: 💬 Questions & ideas
-    url: https://github.com/realiti4/claude-swap/discussions
+    url: https://github.com/adityawibisana/claude-swap/discussions
     about: Ask a question or float a rough idea in Discussions.

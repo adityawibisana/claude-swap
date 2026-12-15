@@ -2,7 +2,7 @@
 //! the desktop app is here.
 //!
 //! The usage endpoint admits about 28-30 requests per account in a trailing
-//! hour, as measured for the Python tool (`src/claude_swap/poll_policy.py`).
+//! hour, as measured for the Python tool (its `poll_policy.py`).
 //! Capacity returns only as old requests age out, so going over the budget
 //! costs up to an hour or more without readings. The plan here keeps under it:
 //!
@@ -46,7 +46,7 @@ const LIMITED_POLL_MAX: Duration = Duration::from_secs(1800);
 const LIMITED_WAIT_SECS: u64 = 300;
 /// Long blocks often renew when asked right at their deadline, so a wait
 /// longer than `LONG_WAIT_SECS` gets this margin (measurements:
-/// `RETRY_AFTER_MARGIN_S` in `src/claude_swap/usage_store.py`).
+/// `RETRY_AFTER_MARGIN_S` in the Python tool's `usage_store.py`).
 const LONG_WAIT_SECS: u64 = 600;
 const LONG_WAIT_MARGIN_SECS: u64 = 900;
 const LIMITED_WAIT_MAX_SECS: u64 = 4500;

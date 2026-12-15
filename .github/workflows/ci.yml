@@ -6,54 +6,33 @@ on:
   pull_request:
     branches: [main]
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
-    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    name: ${{ matrix.os }}
     runs-on: ${{ matrix.runner }}
 
     strategy:
-      # A failing entry does not cancel the others: which systems and versions
-      # fail is part of the finding.
+      # A failing entry does not cancel the others: which systems fail is part
+      # of the finding.
       fail-fast: false
       matrix:
         include:
-          # The oldest supported Python on every system.
-          - { os: Linux, runner: ubuntu-latest, python: '3.12' }
-          - { os: Windows, runner: windows-latest, python: '3.12' }
-          - { os: macOS, runner: macos-latest, python: '3.12' }
-          # The newer ones on Linux, and the newest on macOS too, where the
-          # Keychain, menu bar and Claude Desktop code runs.
-          - { os: Linux, runner: ubuntu-latest, python: '3.13' }
-          - { os: Linux, runner: ubuntu-latest, python: '3.14' }
-          - { os: Linux, runner: ubuntu-latest, python: '3.15' }
-          - { os: macOS, runner: macos-latest, python: '3.15' }
+          - { os: Linux, runner: ubuntu-latest }
+          - { os: Windows, runner: windows-latest }
+          - { os: macOS, runner: macos-latest }
 
     steps:
       - uses: actions/checkout@v4
 
-      # uv (not pip) so the PEP 735 dev dependency-group — pytest,
-      # pytest-asyncio — installs from the committed lockfile, same as local
-      # development.
-      - name: Install uv
-        uses: astral-sh/setup-uv@v6
-        with:
-          python-version: ${{ matrix.python }}
+      - name: Install the Rust version rust-toolchain.toml names
+        run: rustup toolchain install
 
-      - name: Install dependencies
-        run: uv sync --locked
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run tests
-        # The whole suite on every entry, never a selection per system: a test
-        # left out of one system's run can fail there while every job stays
-        # green. On macOS that includes the tests against a real Keychain, on
-        # Windows the Textual TUI ones.
-        #
-        # faulthandler dumps every thread's stack past the budget, the only
-        # clue when a `security` call blocks on an invisible SecurityAgent
-        # dialog. While pyproject sets no faulthandler keys this `-o` is the
-        # only thing setting the budget and the dump does not abort; PR 287
-        # adds them repo-wide at the same 600, after which this is a no-op
-        # and the dump aborts the worker. `timeout-minutes` is the backstop
-        # that holds under either ordering. Off macOS both cost nothing.
         timeout-minutes: 15
-        run: uv run pytest -o faulthandler_timeout=600
+        run: cargo test -p cswap-core

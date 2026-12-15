@@ -13,9 +13,9 @@ body:
   - type: input
     id: version
     attributes:
-      label: cswap version and install method
-      description: Output of `cswap --version`, and whether you installed with uv, pipx, or from source.
-      placeholder: cswap 1.0.0, installed with uv
+      label: claude-swap version and install method
+      description: The release you downloaded, or the commit you built from source.
+      placeholder: v1.4.0, downloaded from Releases
     validations:
       required: true
   - type: dropdown

@@ -1,7 +1,7 @@
 //! `Core` is everything the desktop app does with accounts: the snapshot the
 //! window and tray draw, usage collection, switching, adding and removing.
 //!
-//! Rules carried over from the Python tool (`docs/architecture.md`):
+//! Rules carried over from the Python tool, which hold across this crate:
 //!
 //! - Lock order: claude-swap's `.lock`, Claude Code's credential locks, its
 //!   config lock.
