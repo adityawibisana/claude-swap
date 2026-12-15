@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "cswap-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cswap-core",
  "serde",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "cswap-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

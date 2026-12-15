@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.3.0 - 2026-12-15
+
+- Remove the Python tool; the repository is the desktop app only (af37236)
+
 ## v0.2.0 - 2026-12-14
 
 - Desktop app logs when an account's usage checks are rate-limited (d33eaa2)
