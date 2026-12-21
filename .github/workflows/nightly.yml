@@ -2,7 +2,8 @@ name: Nightly desktop release
 
 # Every night: if the desktop app changed since the last release, bump the
 # minor version, update CHANGELOG.md, test and build claude-swap.exe and publish
-# it as the latest release.
+# it as the latest release, then build claude-swap.dmg from the release tag and
+# add it to the same release.
 #
 # Each action is pinned to a commit, because a tag or a branch can be moved to
 # other code, and this job can push to main.
@@ -32,6 +33,9 @@ jobs:
   release:
     runs-on: windows-latest
     timeout-minutes: 60
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      next: ${{ steps.version.outputs.next }}
     steps:
       - name: Keep line endings as committed
         run: git config --global core.autocrlf false
@@ -143,7 +147,9 @@ jobs:
             echo
             echo "Download **claude-swap.exe** below (Windows x64). It's a single file with nothing to install. It uses Microsoft Edge WebView2, which comes with Windows 10 and 11."
             echo
-            echo "You need Claude Code installed and signed in. On macOS and Linux, build it yourself: see the [README](https://github.com/${GITHUB_REPOSITORY}#get-it-running)."
+            echo "On macOS, download **claude-swap.dmg** (Apple silicon and Intel; it is added a few minutes after the release appears). It is not notarized: the first time, open it from System Settings › Privacy & Security › Open Anyway."
+            echo
+            echo "You need Claude Code installed and signed in. On Linux, build it yourself: see the [README](https://github.com/${GITHUB_REPOSITORY}#get-it-running)."
             echo
             echo "SHA-256 of \`claude-swap.exe\`:"
             echo '```'
@@ -156,3 +162,46 @@ jobs:
             --notes-file "$RUNNER_TEMP/notes.md" \
             --latest \
             --verify-tag
+
+  macos:
+    needs: release
+    if: needs.release.outputs.changed == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      NEXT: ${{ needs.release.outputs.next }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ needs.release.outputs.next }}
+
+      - name: Install the Rust version rust-toolchain.toml names, for both Mac architectures
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install the Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build the universal disk image
+        working-directory: crates/cswap-app
+        run: cargo tauri build --target universal-apple-darwin --bundles dmg
+
+      - name: Add it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg "$RUNNER_TEMP/claude-swap.dmg"
+          SHA=$(shasum -a 256 "$RUNNER_TEMP/claude-swap.dmg" | cut -d' ' -f1)
+          gh release upload "v$NEXT" "$RUNNER_TEMP/claude-swap.dmg" --repo "$GITHUB_REPOSITORY"
+          gh release view "v$NEXT" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          {
+            echo
+            echo "SHA-256 of \`claude-swap.dmg\`:"
+            echo '```'
+            echo "$SHA"
+            echo '```'
+          } >> "$RUNNER_TEMP/notes.md"
+          gh release edit "v$NEXT" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
