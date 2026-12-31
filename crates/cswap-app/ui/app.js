@@ -36,6 +36,19 @@ const demoBackend = () => {
     accounts: accounts.map((a) => ({ ...a, active: a.number === active, switchable: a.status === "ok" && a.number !== active })),
     active, liveEmail: accounts.find((a) => a.number === active).email, liveUnsaved: false, settings, log, dataDir: "~/.claude-swap-backup",
   });
+  const stopped = [];
+  const demoDetails = {
+    "demo-1": { firstPrompt: "People get stuck in a loop after signing in with an expired session. Find out why and fix it.", lastPrompt: "Good. Add a test for the expired case too.",
+      lastReply: "The redirect kept the old session cookie, so the sign-in page sent people straight back. I now clear it first, and I'm adding a test that starts with an expired session.",
+      lastStep: "Run the sign-in tests", asking: "Run the sign-in tests", branch: "fix/login-loop",
+      subagents: [{ about: "Find every redirect", kind: "Explore", finished: true }, { about: "Check cookie rules", kind: "web-fetch", finished: true }] },
+    "demo-2": { firstPrompt: "Move us to the latest version of the test runner.", lastReply: "The upgrade is in. Two tests use an option that is gone, so I'm rewriting them.", lastStep: "Edit: cart.test.js", branch: "test-runner" },
+    "demo-3": { firstPrompt: "Let people export any report as CSV.", lastPrompt: "Use the same column order as the page.",
+      lastReply: "The export button is on every report. I'm matching the column order now.", lastStep: "Edit: export.rs", branch: "csv-export",
+      subagents: [{ about: "Find every report query", kind: "Explore", finished: false }, { about: "Check CSV quoting rules", kind: "web-fetch", finished: true }] },
+    "demo-4": { firstPrompt: "Check our dependencies for updates and security fixes.", lastReply: "Three updates are safe to take. I'm reading the notes of the fourth.", lastStep: "Read: CHANGELOG.md" },
+    "demo-5": { firstPrompt: "Draft the release notes for this month.", lastReply: "The draft is in notes/december.md. Tell me what to change.", lastStep: "Write: december.md" },
+  };
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   return {
     invoke: async (cmd, args = {}) => {
@@ -55,6 +68,16 @@ const demoBackend = () => {
         case "signin_start": await wait(500); return "https://claude.ai/oauth/authorize?code=true&client_id=demo&state=demo";
         case "signin_code": await wait(600); return 5;
         case "add_current": return 1;
+        case "send_to_agent": await wait(1500); return true;
+        case "stop_agent": stopped.push(args.pid); return null;
+        case "list_agents": return { problem: null, agents: [
+          { pid: 1, sessionId: "demo-1", name: "Fix login redirect loop", folder: "/home/me/web-shop", kind: "interactive", entrypoint: "claude-vscode", startedAt: now - 12 * 60e3, status: "waiting", statusSince: now - 2 * 60e3, waitingFor: "permission prompt", profile: null },
+          { pid: 2, sessionId: "demo-2", name: "Upgrade test runner", folder: "/home/me/web-shop", kind: "interactive", entrypoint: "cli", startedAt: now - 8 * 60e3, status: "busy", statusSince: now - 60e3, waitingFor: null, profile: "personal@example.com" },
+          { pid: 3, sessionId: "demo-3", name: "Add CSV export to reports", folder: "/home/me/billing-api", kind: "interactive", entrypoint: "claude-vscode", startedAt: now - 34 * 60e3, status: "busy", statusSince: now - 6 * 60e3, waitingFor: null, profile: null },
+          { pid: 4, sessionId: "demo-4", name: "Nightly dependency check", folder: "/home/me/infra", kind: "background", entrypoint: "cli", startedAt: now - 65 * 60e3, status: "busy", statusSince: now - 14 * 60e3, waitingFor: null, profile: null },
+          { pid: 5, sessionId: "demo-5", name: "Draft release notes", folder: "/home/me/docs-site", kind: "interactive", entrypoint: "cli", startedAt: now - 3.1 * H, status: "idle", statusSince: now - H, waitingFor: null, profile: null },
+        ].filter((a) => !stopped.includes(a.pid)) };
+        case "agent_details": return { model: "claude-opus-5-6", branch: "main", subagents: [], ...demoDetails[args.id] };
         case "open_terminal":
         case "open_vscode": return accounts.find((a) => a.number === args.number).email;
         case "pick_folder": return args.start || "~/projects/demo";
@@ -106,7 +129,8 @@ let toastTimer;
 function toast(text, isError = false) {
   const t = $("#toast");
   t.textContent = text;
-  t.className = "toast" + (isError ? " err" : "");
+  // In the agents view the message box is in the usual corner.
+  t.className = "toast" + (isError ? " err" : "") + (view === "agents" ? " up" : "");
   t.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (t.hidden = true), isError ? 7000 : 4000);
@@ -142,10 +166,11 @@ async function refresh(collect) {
 
 function setView() {
   const v = location.hash.replace("#", "");
-  view = ["accounts", "auto", "sessions"].includes(v) ? v : "accounts";
+  view = ["accounts", "auto", "agents", "sessions"].includes(v) ? v : "accounts";
   document.querySelectorAll(".side a").forEach((a) => a.classList.toggle("on", a.dataset.view === view));
   openMenu = null;
   render();
+  if (view === "agents") loadAgents();
 }
 
 // ---- views -----------------------------------------------------------------
@@ -303,7 +328,7 @@ function nowLine(s) {
 
 function viewSessions() {
   const usable = snap.accounts.filter((a) => a.status === "ok" || a.status === "inference-only");
-  return `<header class="top"><div><h1>Sessions</h1><p class="sub">Run two accounts at once. A session opens Claude Code in a new terminal, or a VS Code window, as the account you pick. Everything else stays on the active account.</p></div></header>
+  return `<header class="top"><div><h1>Sessions</h1><p class="sub">Run two accounts at once. A session opens Claude Code in a new terminal, or a VS Code window, as the account you pick. Everything else stays on the active account. What is already running is under <a href="#agents">Agents</a>.</p></div></header>
     <section class="panel">
       <div class="cols" style="gap:14px;align-items:end">
         <div class="field" style="margin:0"><label for="s-acct" style="display:block;margin-bottom:4px">Account</label>
@@ -324,6 +349,280 @@ function viewSessions() {
       </ul></section>`;
 }
 
+let agents = null; // the ones the app knows of
+let agentsError = null; // why it couldn't ask for them just now
+let agentsBusy = null; // the request that is running
+let agentFilter = "all";
+let openAgent = null; // the key of the agent in the side panel
+let agentInfo = null; // its details; undefined while loading, null when it has none
+let agentInfoError = null;
+let agentInfoBusy = null; // the key its details are being asked for
+let subsOpen = false; // the panel's subagents are unfolded
+const drafts = {}; // key -> the text typed for it and not sent yet, its name, and whether sending it failed
+const sent = {}; // key -> the message it was sent and hasn't read yet, and when
+let sendingTo = null;
+const stopping = new Set(); // the keys of those being stopped: they end on purpose, so their text isn't offered
+
+// One session can run in two places at once, so its id alone doesn't tell
+// which: the process does.
+const agentKey = (a) => `${a.pid}-${a.sessionId ?? ""}`;
+const pickedAgent = () => (openAgent && agents?.find((a) => agentKey(a) === openAgent)) || null;
+const soundOn = () => localStorageGet("cswap.agentSound") !== "off";
+const narrow = () => matchMedia("(max-width: 760px)").matches;
+
+/** Two quiet, rising notes. */
+function chime() {
+  try {
+    const ctx = new AudioContext();
+    ctx.resume();
+    [[659.25, 0], [880, 0.16]].forEach(([pitch, wait], i, notes) => {
+      const at = ctx.currentTime + 0.05 + wait;
+      const note = ctx.createOscillator(), volume = ctx.createGain();
+      note.frequency.value = pitch;
+      volume.gain.setValueAtTime(0, at);
+      volume.gain.linearRampToValueAtTime(0.08, at + 0.02);
+      volume.gain.exponentialRampToValueAtTime(0.0001, at + 0.7);
+      note.connect(volume).connect(ctx.destination);
+      note.start(at);
+      note.stop(at + 0.75);
+      if (i === notes.length - 1) note.onended = () => ctx.close();
+    });
+  } catch {} // no sound output
+}
+
+/** Ask what is running, and redraw what shows it. One request at a time;
+ *  with `fresh`, one that starts after whatever is running now. */
+async function loadAgents(fresh) {
+  if (agentsBusy) {
+    if (!fresh) return;
+    await agentsBusy;
+    return loadAgents(true);
+  }
+  let done;
+  agentsBusy = new Promise((ok) => { done = ok; });
+  try {
+    takeAgents(await call("list_agents"));
+  } catch (e) {
+    agentsError = String(e);
+  } finally {
+    agentsBusy = null;
+    done();
+  }
+  showAgents();
+}
+
+function takeAgents(seen) {
+  agents = seen.agents;
+  agentsError = seen.problem;
+}
+
+/** Redraw what shows the agents, after a new list or an error. */
+function showAgents() {
+  const ended = openAgent && !pickedAgent();
+  if (ended) openAgent = null;
+  const waiting = (agents || []).filter((a) => a.status === "waiting").length;
+  const badge = $("#agents-badge");
+  badge.hidden = !waiting;
+  badge.textContent = waiting;
+  badge.setAttribute("aria-label", `${waiting} need you`);
+  if (view !== "agents") return;
+  // The panel of one that has ended goes even while the window is hidden: what
+  // is typed in it would belong to no agent.
+  if (!dialog.open && (ended || !document.hidden)) render();
+  if (document.hidden) return;
+  offerDraft();
+  loadAgentInfo();
+}
+
+/** Show what was typed for an agent that is gone since, so it isn't lost. The
+ *  text is kept until the person closes this: a request that ends meanwhile can
+ *  close it too, or put its own dialog here. */
+function offerDraft() {
+  if (dialog.open || agentsError) return;
+  const key = Object.keys(drafts).find((k) => k !== sendingTo && !stopping.has(k) && !agents.some((a) => agentKey(a) === k));
+  if (!key) return;
+  const { text, name, tried } = drafts[key];
+  if (!text.trim()) { delete drafts[key]; return; }
+  showDialog(`<div class="dlg"><h2>Your message to “${esc(name || "Unnamed session")}” ${tried ? "may not have arrived" : "wasn't sent"}</h2>
+    <p style="margin:0">That session isn't in the list any more. Copy the message if you still need it.</p>
+    <div class="unsent" id="unsent" data-v="${esc(key)}" tabindex="0" role="region" aria-label="Your message">${esc(text)}</div>
+    <div class="end"><button class="btn" data-act="close">Close</button><button class="btn primary" data-act="copy-unsent">Copy message</button></div></div>`);
+}
+
+/** The person is done with the text that is shown. */
+function dropDraft() {
+  if (dialog.open) delete drafts[$("#unsent")?.dataset.v];
+}
+
+/** Ask about the picked agent, apart from the list so neither waits. */
+async function loadAgentInfo() {
+  const a = pickedAgent();
+  const key = openAgent;
+  if (!a || agentInfoBusy === key) return;
+  agentInfoBusy = key;
+  let info = null, error = null;
+  try { info = await call("agent_details", { id: a.sessionId, since: a.startedAt ?? null }); } catch (e) { error = String(e); }
+  if (agentInfoBusy === key) agentInfoBusy = null;
+  if (key !== openAgent) return; // another one was picked meanwhile
+  agentInfo = info;
+  agentInfoError = error;
+  if (sent[key] && info?.lastMessageAt >= sent[key].at) delete sent[key];
+  if (view === "agents" && !dialog.open) render();
+}
+
+function closeAgent() {
+  const key = openAgent;
+  openAgent = null;
+  render();
+  const row = document.getElementById(`a-${key}`);
+  row?.focus({ preventScroll: true });
+  if (narrow()) row?.scrollIntoView({ block: "center" });
+}
+
+function pickAgent(key) {
+  if (openAgent === key) return closeAgent();
+  openAgent = key;
+  agentInfo = undefined;
+  agentInfoError = null;
+  subsOpen = false;
+  render();
+  // In a narrow window the panel is below the list.
+  if (narrow()) $(".about")?.scrollIntoView();
+  loadAgentInfo();
+}
+
+const agentStates = { waiting: ["warn", "Needs you"], busy: ["active", "Working"], idle: ["muted", "Idle"] };
+const waitingFor = (a) => ({ "permission prompt": "needs your approval", "input needed": "has a question for you" }[a.waitingFor] || (a.waitingFor ? `waiting for: ${a.waitingFor}` : "waiting for your answer"));
+// One the person opened, such as /cost. It counts as idle, but reads no message until the menu is closed.
+const menuOpen = (a) => a.waitingFor === "dialog open";
+const agentPlace = (a) => (a.kind === "background" ? "In the background" : { cli: "Terminal", "claude-vscode": "VS Code" }[a.entrypoint]);
+const subagentKinds = { Explore: "Searches the code", Plan: "Plans the work", "web-fetch": "Reads web pages", "general-purpose": "General helper", fork: "Copy of this agent" };
+
+// The robot looks around while it works and blinks now and then when idle; a
+// hand waves when the agent needs an answer.
+const agentIcons = {
+  busy: `<svg class="bot-busy" width="13" height="13" viewBox="0 0 13 13" aria-hidden="true"><rect x="1" y="4" width="11" height="8" rx="2.4"/><path d="M6.5 4V1.4"/><g class="bot-look"><path class="bot-eyes" d="M4.6 7.4v1.5M8.4 7.4v1.5"/></g></svg>`,
+  idle: `<svg class="bot-idle" width="15" height="14" viewBox="0 0 15 14" aria-hidden="true"><path d="M7.5 3V1.2"/><rect x="1" y="3" width="13" height="10" rx="3.2"/><g class="bot-eyes"><rect x="4.2" y="6" width="2" height="4" rx="1"/><rect x="8.8" y="6" width="2" height="4" rx="1"/></g></svg>`,
+  waiting: `<svg class="hand" width="12" height="14" viewBox="0 0 12 14" aria-hidden="true"><path class="fingers" d="M3.6 8V3.4M5.6 7V1.6M7.6 7V2.1M9.6 8V3.8M3.7 9.8 1.4 7.6"/><path d="M2.9 7h7.4v2.6a3.6 3.6 0 0 1-3.7 3.6c-1.7 0-2.6-.7-3.7-2.4z"/></svg>`,
+};
+
+function agentTag(a) {
+  const [cls, label] = agentStates[a.status] || ["muted", a.status || "Running"];
+  return `<span class="tag state ${cls}">${agentIcons[a.status] || ""}${esc(label)}</span>`;
+}
+
+function lasted(ms) {
+  const min = Math.max(0, Math.floor((Date.now() - ms) / 60e3));
+  if (min < 60) return min < 1 ? "under 1m" : `${min}m`;
+  const h = Math.floor(min / 60);
+  return h < 24 ? `${h}h ${min % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+/** How long it has been in its state, or else since when it is open. */
+function agentTime(a) {
+  if (a.status && a.statusSince != null) return `for ${lasted(a.statusSince)}`;
+  return a.startedAt != null ? `open ${lasted(a.startedAt)}` : "";
+}
+
+function agentPanel(a) {
+  const d = agentInfo;
+  const item = (label, text, wide) => (text ? `<div${wide ? ' class="wide"' : ""}><dt>${label}</dt><dd>${esc(text)}</dd></div>` : "");
+  const facts = `<dl>${item("Folder", a.folder, true)}${item("Account", a.profile, true)}${item("Where", agentPlace(a))}${item("Opened", a.startedAt != null && `${lasted(a.startedAt)} ago`)}${item("Branch", d?.branch)}${item("Model", d?.model)}</dl>`;
+  const mine = sent[openAgent] ? item("You sent this, and it hasn't read it yet. If it stays here, the agent may be asking you to approve it.", sent[openAgent].text, true) : "";
+  let about = "";
+  if (agentInfoError) about = `<p class="meta">${esc(agentInfoError)}</p>`;
+  else if (d === undefined) about = `<p class="meta"><span class="spin"></span></p>`;
+  else if (!d || !(d.firstPrompt || d.lastReply)) about = mine ? `<dl>${mine}</dl>` : `<p class="meta">Nothing has been said in this session yet.</p>`;
+  else about = `<dl>${item("Started with", d.firstPrompt, true)}${item("Latest request", d.lastPrompt, true)}${mine}${item("Latest reply", d.lastReply, true)}${item("Last step", d.lastStep, true)}</dl>`;
+  const subs = d?.subagents || [];
+  const shown = subs.slice(0, 6);
+  const live = subs.filter((s) => !s.finished).length;
+  const list = `<ul class="subs">${shown.map((s) => `<li><div><b>${esc(s.about)}</b>${s.kind && s.kind !== s.about ? `<div class="meta">${esc(subagentKinds[s.kind] || s.kind)}</div>` : ""}</div><span class="${s.finished ? "meta" : "live"}">${s.finished ? "Finished" : "Working"}</span></li>`).join("")}</ul>${subs.length > shown.length ? `<p class="meta">and ${subs.length - shown.length} more</p>` : ""}`;
+  const subagents = subs.length
+    ? `<div><button class="fold" id="agent-subs" data-act="agent-subs" aria-expanded="${subsOpen}"><b>Subagents</b><span class="meta">${subs.length}${live ? ` · ${live} working` : ""}</span><span class="fold-end">${subsOpen ? "Hide" : "Show"}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></span></button>${subsOpen ? list : ""}</div>` : "";
+  const name = esc(a.name || "Unnamed session");
+  return `<section class="panel about" id="p-${esc(openAgent)}" aria-label="${name}">
+    <div class="about-head"><div>${agentTag(a)}<h2>${name}</h2></div>
+      <button class="icon-btn" id="agent-close" data-act="agent-close" aria-label="Close details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg><span>Back to list</span></button></div>
+    <div class="about-body" tabindex="0" role="region" aria-label="Details">${askNotice(a, d)}${facts}${about}${subagents}</div>
+    ${messageBox(a)}
+  </section>`;
+}
+
+/** What a waiting agent wants, and where to answer it. */
+function askNotice(a, d) {
+  if (a.status !== "waiting") return "";
+  const asks = a.waitingFor === "permission prompt";
+  const what = a.waitingFor === "input needed" ? "It has a question for you" : !asks ? `It is ${waitingFor(a)}` : d?.asking ? `It wants your permission: ${d.asking}` : "It needs your approval";
+  const where = { cli: "in its terminal", "claude-vscode": "in its VS Code window" }[a.kind !== "background" && a.entrypoint] || "in Claude Code";
+  return `<div class="notice warn"><div><b>${esc(what)}</b><div>Answer it ${where}.</div></div></div>`;
+}
+
+function messageBox(a) {
+  const busy = sendingTo === openAgent;
+  const quota = `a little of ${a.profile ? `${a.profile}'s` : "the active account's"} quota`;
+  const note = `${a.status === "waiting" ? "This can't answer what it is asking" : menuOpen(a) ? "A menu is open in it, so it reads this once that is closed" : "It can't approve permissions or run slash commands"}. It arrives as a message from another Claude session and uses ${quota}.`;
+  return `<div class="msg"><label for="agent-msg">Send a message</label>
+    <p class="meta" id="agent-msg-note">${esc(note)}</p>
+    <textarea id="agent-msg" rows="2" maxlength="4000" placeholder="${a.status === "waiting" ? "What should it do after that?" : "What should it do next?"}" aria-describedby="agent-msg-note" ${busy ? "readonly" : ""}></textarea>
+    <div class="msg-foot"><button class="btn danger" id="agent-stop" data-act="agent-stop">Stop agent</button>
+      <button class="btn primary" id="agent-send" data-act="agent-send" ${sendingTo ? "disabled" : ""}>${busy ? '<span class="spin"></span> Sending…' : "Send"}</button></div></div>`;
+}
+
+async function sendMessage() {
+  const a = pickedAgent();
+  const key = openAgent;
+  const text = (drafts[key]?.text || "").trim();
+  if (!a || sendingTo) return;
+  if (!text) { toast("Write a message first.", true); $("#agent-msg")?.focus(); return; }
+  const at = Date.now(); // this message is sent later than this, and those before it were sent sooner
+  sendingTo = key;
+  render();
+  const exact = await act(call("send_to_agent", { pid: a.pid, id: a.sessionId, text }), (same) =>
+    !same ? "Message sent, but the wording may have changed on the way."
+    : a.status === "waiting" ? "Message sent. The agent reads it once you have answered it."
+    : menuOpen(a) ? "Message sent. The agent reads it once its menu is closed." : "Message sent.");
+  sendingTo = null;
+  if (exact !== undefined) {
+    sent[key] = { text, at };
+    delete drafts[key];
+    if (openAgent === key && $("#agent-msg")) $("#agent-msg").value = "";
+  } else if (drafts[key]) {
+    drafts[key].tried = true;
+  }
+  if (view === "agents") {
+    render();
+    if (openAgent === key && [document.body, $("#agent-send")].includes(document.activeElement)) $("#agent-msg")?.focus({ preventScroll: true });
+  }
+  loadAgents(true);
+}
+
+function stopDialog(a) {
+  showDialog(`<div class="dlg"><h2>Stop “${esc(a.name || "Unnamed session")}”?</h2>
+    <p style="margin:0">${a.status === "idle" ? "It closes right away." : "It stops right away, in the middle of what it is doing."} The conversation is kept, so you can resume it later in Claude Code.</p>
+    <div class="end"><button class="btn" data-act="close">Cancel</button><button class="btn warn" data-act="agent-stop-go" data-n="${a.pid}" data-v="${esc(a.sessionId)}">Stop agent</button></div></div>`);
+}
+
+function viewAgents() {
+  const top = `<header class="top"><div><h1>Agents</h1><p class="sub">Every Claude Code session running on this computer, and what it is doing now.</p></div>
+    <div class="row"><span style="font-weight:600">Sound when done</span><button class="switch" id="agent-sound" role="switch" aria-checked="${soundOn()}" aria-label="Play a soft sound when an agent finishes" data-act="agent-sound"></button></div></header>`;
+  const problem = `<div id="agents-problem">${agentsError ? `<div class="notice warn">${esc(agentsError)}${agents?.length ? " This is the last list that arrived." : ""}</div>` : ""}</div>`;
+  if (!agents) return top + problem + (agentsError ? "" : `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Looking for agents…</p>`);
+  if (!agents.length) return top + problem + (agentsError ? "" : `<section class="panel empty"><h2>No agents running</h2><p class="sub" style="margin:0 auto">Start Claude Code in a terminal or VS Code and it shows up here.</p></section>`);
+  const filters = [["all", "All"], ...Object.entries(agentStates).map(([k, [, label]]) => [k, label])]
+    .map(([k, label]) => `<button class="filter" id="f-${k}" data-act="agent-filter" data-v="${k}" aria-pressed="${agentFilter === k}">${label} ${k === "all" ? agents.length : agents.filter((a) => a.status === k).length}</button>`).join("");
+  const rows = agents.filter((a) => agentFilter === "all" || a.status === agentFilter).map((a) => {
+    const folder = a.folder.split(/[\\/]/).filter(Boolean).pop() || a.folder;
+    const notes = [folder, a.status === "waiting" ? waitingFor(a) : menuOpen(a) && "a menu is open", a.kind === "background" && "in the background", a.profile && `as ${a.profile}`].filter(Boolean).join(" · ");
+    const key = esc(agentKey(a));
+    return `<li id="r-${key}"><button class="agent" id="a-${key}" aria-pressed="${agentKey(a) === openAgent}" ${a.sessionId ? `data-act="agent-open" data-v="${key}"` : "disabled"}>
+      <span><b>${esc(a.name || "Unnamed session")}</b><span class="meta">${esc(notes)}</span></span><span class="agent-end">${agentTag(a)}<span class="meta">${esc(agentTime(a))}</span></span></button></li>`;
+  }).join("");
+  const picked = pickedAgent();
+  return top + problem + `<div class="row" role="group" aria-label="Filter by state">${filters}</div>
+    <div class="agents${picked ? " split" : ""}"><ul>${rows || `<li class="meta" id="r-none">No agents in this state right now.</li>`}</ul>${picked ? agentPanel(picked) : ""}</div>`;
+}
+
 /** Ask for a folder, starting at the last one used. Null when cancelled. */
 async function pickFolder() {
   try {
@@ -341,15 +640,47 @@ const opened = { open_terminal: (e) => `Opened Claude Code as ${e}.`, open_vscod
 function localStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
+let drawnAgents = false; // the page shows the agents view
+
 function render() {
   $("#side-status").innerHTML = sideStatus();
+  const main = $("#main");
   if (!snap) {
-    $("#main").innerHTML = `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Loading your accounts…</p>`;
+    main.innerHTML = `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Loading your accounts…</p>`;
+    drawnAgents = false;
     return;
   }
+  const html = view === "auto" ? viewAuto() : view === "agents" ? viewAgents() : view === "sessions" ? viewSessions() : viewAccounts();
   const focused = document.activeElement?.id;
-  $("#main").innerHTML = view === "auto" ? viewAuto() : view === "sessions" ? viewSessions() : viewAccounts();
-  if (focused && document.getElementById(focused)) document.getElementById(focused).focus();
+  if (view === "agents" && drawnAgents) {
+    const next = document.createElement("main");
+    next.innerHTML = html;
+    morph(main, next);
+  } else {
+    main.innerHTML = html;
+  }
+  drawnAgents = view === "agents";
+  const box = $("#agent-msg");
+  if (box && !box.value) box.value = drafts[openAgent]?.text || "";
+  if (focused && document.activeElement?.id !== focused) document.getElementById(focused)?.focus({ preventScroll: true });
+}
+
+/** Make the children of `from` like those of `to`, touching only what differs.
+ *  The agents view redraws every few seconds: what is typed, selected or
+ *  scrolled in it stays as it is. */
+function morph(from, to) {
+  const next = [...to.childNodes];
+  const old = [...from.childNodes];
+  next.forEach((n, i) => {
+    const o = old[i];
+    if (!o) return from.append(n);
+    if (o.nodeName !== n.nodeName || o.id !== n.id) return o.replaceWith(n);
+    if (o.nodeType !== Node.ELEMENT_NODE) { if (o.data !== n.data) o.data = n.data; return; }
+    for (const { name } of [...o.attributes]) if (!n.hasAttribute(name)) o.removeAttribute(name);
+    for (const { name, value } of n.attributes) if (o.getAttribute(name) !== value) o.setAttribute(name, value);
+    if (o.nodeName !== "TEXTAREA") morph(o, n);
+  });
+  old.slice(next.length).forEach((o) => o.remove());
 }
 
 // ---- dialogs ---------------------------------------------------------------
@@ -364,6 +695,7 @@ function closeDialog() {
 }
 dialog.addEventListener("close", () => {
   if (signinRunning) { call("signin_cancel"); signinRunning = false; }
+  if (view === "agents") showAgents(); // it wasn't redrawn behind the dialog
 });
 
 let signinRunning = false;
@@ -444,7 +776,11 @@ document.addEventListener("click", async (ev) => {
     case "add": addTab = "signin"; signinLink = null; addDialog(); break;
     case "save-current": addTab = "current"; addDialog(); break;
     case "tab": addTab = el.dataset.v; addDialog(); break;
-    case "close": closeDialog(); break;
+    case "close":
+      if (ev.detail > 1 && $("#unsent")) break; // a double click on the text before this one
+      dropDraft();
+      closeDialog();
+      break;
     case "signin-start":
       signinRunning = true; addDialog();
       try { signinLink = await call("signin_start"); } catch (e) { signinRunning = false; toast(String(e), true); }
@@ -478,6 +814,40 @@ document.addEventListener("click", async (ev) => {
       if (!folder) break;
       const cmd = el.dataset.act === "term" ? "open_terminal" : "open_vscode";
       await act(call(cmd, { number: n, folder }), opened[cmd]);
+      break;
+    }
+    case "agent-open": pickAgent(el.dataset.v); break;
+    case "agent-close": closeAgent(); break;
+    case "agent-sound": localStorageSet("cswap.agentSound", soundOn() ? "off" : "on"); render(); if (soundOn()) chime(); break;
+    case "agent-subs":
+      subsOpen = !subsOpen;
+      render();
+      // They open below what is on screen. In a narrow window the message box covers the end of the page.
+      if (subsOpen) $("#agent-subs").parentElement.scrollIntoView({ block: narrow() ? "start" : "nearest" });
+      break;
+    case "copy-unsent":
+      if (ev.detail > 1) break;
+      try { await navigator.clipboard.writeText($("#unsent").textContent); dropDraft(); closeDialog(); toast("Message copied."); } catch { toast("Select the message and copy it.", true); }
+      break;
+    case "agent-send": await sendMessage(); break;
+    case "agent-stop": { const a = pickedAgent(); if (a) stopDialog(a); break; }
+    case "agent-stop-go": {
+      const id = el.dataset.v, key = `${n}-${id}`, draft = drafts[key];
+      stopping.add(key);
+      el.disabled = true; el.innerHTML = '<span class="spin"></span> Stopping…';
+      const stopped = await act(call("stop_agent", { pid: n, id }), "Agent stopped.");
+      stopping.delete(key);
+      if (stopped !== undefined && drafts[key] === draft) delete drafts[key]; // text typed since is offered
+      if (dialog.contains(el)) closeDialog(); // another dialog may be open by now
+      await loadAgents(true);
+      if (view === "agents" && !dialog.open && document.activeElement === document.body) $("#f-all")?.focus({ preventScroll: true });
+      break;
+    }
+    case "agent-filter": {
+      agentFilter = el.dataset.v;
+      const a = pickedAgent();
+      if (a && agentFilter !== "all" && a.status !== agentFilter) openAgent = null; // its draft is kept
+      render();
       break;
     }
     case "browse": {
@@ -514,6 +884,7 @@ document.addEventListener("submit", async (ev) => {
 
 document.addEventListener("input", (ev) => {
   const id = ev.target.id;
+  if (id === "agent-msg") drafts[openAgent] = { text: ev.target.value, name: pickedAgent()?.name };
   if (id === "th" || id === "wk") $(`#${id}-v`).textContent = ev.target.value + "%";
 });
 
@@ -526,6 +897,8 @@ document.addEventListener("change", async (ev) => {
 });
 
 document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey) && ev.target.id === "agent-msg") { ev.preventDefault(); sendMessage(); }
+  if (ev.key === "Escape" && !ev.repeat) dropDraft();
   if (ev.key === "Escape" && openMenu !== null) { openMenu = null; render(); }
   if (ev.key === "Enter" && ev.target.id === "code") document.querySelector('[data-act="signin-finish"]')?.click();
 });
@@ -534,8 +907,36 @@ window.addEventListener("hashchange", setView);
 
 backend.listen("changed", () => { if (!dialog.open && openMenu === null && !document.activeElement?.matches("input,select")) refresh(false); });
 backend.listen("notice", (e) => toast(e.payload));
+// An agent clicked in the tray; without a key, the whole list. It can open
+// behind the window with unsent text, but not behind another dialog.
+const inDialog = () => dialog.open && !$("#unsent");
+backend.listen("open-agent", async ({ payload: key }) => {
+  if (inDialog()) return;
+  location.hash = "#agents";
+  setView(); // the hash's own event comes later
+  if (!key) return;
+  if (!agents?.some((a) => agentKey(a) === key)) await loadAgents(true);
+  if (openAgent === key || inDialog()) return;
+  const agent = agents?.find((a) => agentKey(a) === key);
+  if (!agent) return toast(agentsError || "This agent has already ended.", !!agentsError);
+  if (!agent.sessionId) return; // the list doesn't open it either
+  agentFilter = "all";
+  pickAgent(key);
+});
 
 setView();
 refresh(true);
 setInterval(() => { if (!document.hidden) refresh(true); }, 30000);
+// Often while the list is on screen. The app looks by itself too, less often
+// but also while the window is closed, and sends what it saw.
+if (view !== "agents") loadAgents();
+setInterval(() => { if (!document.hidden && view === "agents") loadAgents(); }, 3000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadAgents(); });
+backend.listen("agents", ({ payload }) => { takeAgents(payload); showAgents(); });
+backend.listen("agent-finished", () => { if (soundOn()) chime(); });
+// The tray icon can't ask the system about this itself.
+const lessMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const tellMotion = () => call("less_motion", { on: lessMotion.matches }).catch(() => {});
+lessMotion.addEventListener("change", tellMotion);
+tellMotion();
 }
