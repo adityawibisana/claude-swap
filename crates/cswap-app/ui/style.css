@@ -141,6 +141,11 @@ td.t { white-space: nowrap; color: var(--mute); }
 .about dt { color: var(--mute); font-size: 13px; }
 .about dd { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .subs li { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.msg { display: flex; flex-direction: column; gap: 8px; }
+.msg label { font-weight: 600; font-size: 15px; }
+.msg textarea { width: 100%; min-height: 84px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--bg); color: inherit; font: inherit; resize: none; }
+.msg-foot { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; }
+.msg-foot .btn { flex: none; }
 .live { color: var(--blue-ink); font-size: 13px; font-weight: 600; }
 .empty { text-align: center; padding: 48px 20px; }
 .empty h2 { font-size: 22px; }

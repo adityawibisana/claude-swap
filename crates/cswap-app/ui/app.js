@@ -56,6 +56,7 @@ const demoBackend = () => {
         case "signin_start": await wait(500); return "https://claude.ai/oauth/authorize?code=true&client_id=demo&state=demo";
         case "signin_code": await wait(600); return 5;
         case "add_current": return 1;
+        case "send_to_agent": await wait(1500); return true;
         case "stop_agent": stopped.push(args.pid); return null;
         case "list_agents": return [
           { pid: 1, sessionId: "demo-1", name: "Fix login redirect loop", folder: "/home/me/web-shop", kind: "interactive", startedAt: now - 12 * 60e3, status: "waiting", waitingFor: "permission prompt", profile: null },
@@ -406,8 +407,38 @@ function agentPanel(a) {
     <div class="about-head"><div>${agentTag(a)}<h2>${esc(a.name || "Unnamed session")}</h2>${a.status === "waiting" && a.waitingFor ? `<div class="meta">Waiting for: ${esc(a.waitingFor)}</div>` : ""}</div>
       <button class="icon-btn" id="agent-close" data-act="agent-open" data-v="${esc(a.sessionId)}" aria-label="Close details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
     ${facts}${about}${subagents}
+    ${messageBox(a)}
     <div class="row"><button class="btn danger" id="agent-stop" data-act="agent-stop">Stop agent</button></div>
   </section>`;
+}
+
+const drafts = {}; // session id -> what is typed for it and not sent yet
+let sendingTo = null;
+
+function messageBox(a) {
+  const busy = sendingTo === a.sessionId;
+  const note = a.status === "waiting"
+    ? "It is waiting for your answer, which a message can't give: answer it there. It reads this afterwards."
+    : "It arrives as a message from another Claude session. It can't approve permissions or run slash commands, and sending uses a little of your quota.";
+  return `<div class="msg"><label for="agent-msg">Send a message</label>
+    <textarea id="agent-msg" rows="3" maxlength="4000" placeholder="What should it do next?" aria-describedby="agent-msg-note" ${busy ? "disabled" : ""}></textarea>
+    <div class="msg-foot"><span class="meta" id="agent-msg-note">${note}</span>
+      <button class="btn primary" id="agent-send" data-act="agent-send" ${sendingTo ? "disabled" : ""}>${busy ? '<span class="spin"></span> Sending…' : "Send"}</button></div></div>`;
+}
+
+async function sendMessage() {
+  const a = agents?.find((x) => x.sessionId === openAgent);
+  const text = (drafts[openAgent] || "").trim();
+  if (!a || sendingTo) return;
+  if (!text) { toast("Write a message first.", true); $("#agent-msg")?.focus(); return; }
+  sendingTo = a.sessionId;
+  render();
+  const exact = await act(call("send_to_agent", { pid: a.pid, id: a.sessionId, text }), (same) =>
+    same ? "Message sent. If the agent doesn't react, it may be asking you to approve the message." : "Message sent, but the wording may have changed on the way.");
+  sendingTo = null;
+  if (exact !== undefined) delete drafts[a.sessionId];
+  if (view === "agents") render();
+  loadAgents();
 }
 
 function stopDialog(a) {
@@ -469,7 +500,10 @@ function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
 let drawnAgents = null;
 
+let composing = false; // an input method is mid-word: a redraw would drop it
+
 function render() {
+  if (composing) return;
   $("#side-status").innerHTML = sideStatus();
   if (!snap) {
     $("#main").innerHTML = `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Loading your accounts…</p>`;
@@ -480,9 +514,13 @@ function render() {
   // selected text stays selected.
   if (view === "agents" && html === drawnAgents) return;
   drawnAgents = view === "agents" ? html : null;
-  const focused = document.activeElement?.id;
+  const was = document.activeElement;
+  const caret = was?.id === "agent-msg" ? [was.selectionStart, was.selectionEnd, was.scrollTop] : null;
   $("#main").innerHTML = html;
-  if (focused && document.getElementById(focused)) document.getElementById(focused).focus();
+  const box = $("#agent-msg");
+  if (box) box.value = drafts[openAgent] || "";
+  if (was?.id && document.getElementById(was.id)) document.getElementById(was.id).focus({ preventScroll: true });
+  if (box && caret) { box.setSelectionRange(caret[0], caret[1]); box.scrollTop = caret[2]; }
 }
 
 // ---- dialogs ---------------------------------------------------------------
@@ -614,6 +652,7 @@ document.addEventListener("click", async (ev) => {
       break;
     }
     case "agent-open": await toggleAgent(el.dataset.v); break;
+    case "agent-send": await sendMessage(); break;
     case "agent-stop": { const a = agents?.find((x) => x.sessionId === openAgent); if (a) stopDialog(a); break; }
     case "agent-stop-go": {
       const id = el.dataset.v;
@@ -658,6 +697,7 @@ document.addEventListener("submit", async (ev) => {
 
 document.addEventListener("input", (ev) => {
   const id = ev.target.id;
+  if (id === "agent-msg") drafts[openAgent] = ev.target.value;
   if (id === "th" || id === "wk") $(`#${id}-v`).textContent = ev.target.value + "%";
 });
 
@@ -669,7 +709,10 @@ document.addEventListener("change", async (ev) => {
   if (id === "poll") await saveSettings({ pollSecs: Number(ev.target.value) });
 });
 
+document.addEventListener("compositionstart", () => { composing = true; });
+document.addEventListener("compositionend", () => { composing = false; });
 document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey) && ev.target.id === "agent-msg") { ev.preventDefault(); sendMessage(); }
   if (ev.key === "Escape" && openMenu !== null) { openMenu = null; render(); }
   if (ev.key === "Enter" && ev.target.id === "code") document.querySelector('[data-act="signin-finish"]')?.click();
 });

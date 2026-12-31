@@ -129,6 +129,14 @@ async fn agent_details(state: State<'_, App>, id: String, since: Option<i64>) ->
 }
 
 #[tauri::command]
+async fn send_to_agent(app: AppHandle, state: State<'_, App>, pid: u32, id: String, text: String) -> Cmd<bool> {
+    let core = state.core.clone();
+    let exact = blocking(move || agents::send(&core, pid, &id, &text)).await?;
+    after_change(&app);
+    Ok(exact)
+}
+
+#[tauri::command]
 async fn stop_agent(app: AppHandle, state: State<'_, App>, pid: u32, id: String) -> Cmd<()> {
     let core = state.core.clone();
     blocking(move || agents::stop(&core, pid, &id)).await?;
@@ -428,6 +436,7 @@ fn main() {
             list_agents,
             agent_details,
             stop_agent,
+            send_to_agent,
             open_terminal,
             open_vscode,
             pick_folder,

@@ -1,7 +1,7 @@
 //! Listing running sessions, with canned `claude agents --json` output.
 
 use cswap_core::{
-    agents::{details_in, end_process, list_with, still_running},
+    agents::{delivered, details_in, end_process, list_with, still_running},
     error::msg,
 };
 use std::fs;
@@ -147,4 +147,40 @@ fn ending_a_process_waits_until_it_is_gone() {
     let reaped = std::thread::spawn(move || child.wait().unwrap());
     end_process(pid).unwrap();
     assert!(!reaped.join().unwrap().success());
+}
+
+#[test]
+fn a_message_counts_as_sent_only_when_it_was_accepted() {
+    let call = |text: &str| {
+        serde_json::json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "SendMessage", "input": {"to": "uds:/s", "message": text}}]}})
+        .to_string()
+    };
+    let answer = |text: &str| {
+        serde_json::json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "content": [{"type": "text", "text": text}]}]}})
+        .to_string()
+    };
+    let ok = answer(r#"{"success":true,"message":"in that session's inbox"}"#);
+    assert!(delivered(&format!("{}\n{ok}", call("Hi \"you\"\nthere")), "Hi \"you\"\nthere").unwrap());
+    assert!(!delivered(&format!("{}\n{ok}", call("Hello")), "Hi").unwrap());
+    assert!(delivered(&format!("{}\n{}", call("Hi"), answer(r#"{"success":false}"#)), "Hi").is_err());
+    assert!(delivered(&call("Hi"), "Hi").is_err());
+    assert!(delivered("not signed in", "Hi").is_err());
+}
+
+#[test]
+fn a_message_from_another_session_shows_as_the_latest_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects").join("p");
+    fs::create_dir_all(&dir).unwrap();
+    let lines = [
+        serde_json::json!({"type": "user", "origin": {"kind": "human"}, "message": {"content": "Start"}}).to_string(),
+        serde_json::json!({"type": "user", "origin": {"kind": "peer"}, "message": {"content":
+            "Another Claude session sent a message:\n<cross-session-message from=\"uds:/s\">\nNow the tests\n\n(Sent from claude-swap. Answer here in this session: the sender can't receive a reply.)\n</cross-session-message>\n\nThis came from another Claude session."}})
+        .to_string(),
+    ];
+    fs::write(dir.join("s.jsonl"), lines.join("\n")).unwrap();
+    let d = details_in(&[tmp.path().to_path_buf()], "s", None).unwrap().unwrap();
+    assert_eq!((d.first_prompt.as_deref(), d.last_prompt.as_deref()), (Some("Start"), Some("Now the tests")));
 }
