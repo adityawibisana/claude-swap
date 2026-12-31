@@ -1,7 +1,7 @@
 //! Listing running sessions, with canned `claude agents --json` output.
 
 use cswap_core::{
-    agents::{delivered, details_in, end_process, list_with, still_running},
+    agents::{address, background_id, delivered, details_in, end_process, list_with, message, run, still_running, MESSAGE_MAX},
     error::msg,
 };
 use std::fs;
@@ -15,7 +15,7 @@ const MAIN: &str = r#"[
 #[test]
 fn waiting_comes_first_and_idle_last() {
     let tmp = tempfile::tempdir().unwrap();
-    let agents = list_with(tmp.path(), |_| Ok(MAIN.into())).unwrap();
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(MAIN.into())).unwrap();
     assert_eq!(agents.iter().map(|a| a.pid).collect::<Vec<_>>(), [3, 2, 1]);
     assert_eq!(agents[0].waiting_for.as_deref(), Some("permission prompt"));
     assert_eq!(agents[0].folder, "/w/c");
@@ -28,7 +28,7 @@ fn a_profiles_sessions_carry_its_account() {
     let sessions = tmp.path().join("desktop-sessions");
     fs::create_dir_all(sessions.join("2-some-one@example.com")).unwrap();
     fs::create_dir_all(sessions.join("not a profile")).unwrap();
-    let agents = list_with(tmp.path(), |profile| {
+    let agents = list_with(tmp.path(), tmp.path(), |profile| {
         Ok(match profile {
             None => MAIN.into(),
             Some(dir) => {
@@ -47,7 +47,7 @@ fn a_profiles_sessions_carry_its_account() {
 fn missing_and_unknown_fields_are_kept_as_they_are() {
     let tmp = tempfile::tempdir().unwrap();
     let text = r#"[{"pid": 1, "kind": "background", "status": "napping", "extra": {"x": 1}}, {"pid": 2, "name": " "}]"#;
-    let agents = list_with(tmp.path(), |_| Ok(text.into())).unwrap();
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.into())).unwrap();
     assert_eq!(agents[0].status.as_deref(), Some("napping"));
     assert_eq!(agents[0].kind, "background");
     assert_eq!((agents[1].status.as_deref(), agents[1].name.as_deref()), (None, None));
@@ -56,9 +56,9 @@ fn missing_and_unknown_fields_are_kept_as_they_are() {
 #[test]
 fn output_that_is_no_list_is_an_error_and_none_running_is_not() {
     let tmp = tempfile::tempdir().unwrap();
-    assert!(list_with(tmp.path(), |_| Ok("Usage: claude [options]".into())).is_err());
-    assert!(list_with(tmp.path(), |_| Err(msg("no"))).is_err());
-    assert_eq!(list_with(tmp.path(), |_| Ok("[]\n".into())).unwrap(), []);
+    assert!(list_with(tmp.path(), tmp.path(), |_| Ok("Usage: claude [options]".into())).is_err());
+    assert!(list_with(tmp.path(), tmp.path(), |_| Err(msg("no"))).is_err());
+    assert_eq!(list_with(tmp.path(), tmp.path(), |_| Ok("[]\n".into())).unwrap(), []);
 }
 
 #[test]
@@ -83,7 +83,6 @@ fn details_tell_what_a_session_is_about() {
     let d = details_in(&homes, "s-1", None).unwrap().unwrap();
     assert_eq!(d.first_prompt.as_deref(), Some("Fix the login"));
     assert_eq!(d.last_prompt.unwrap().chars().count(), 601);
-    assert_eq!(d.prompts, 2);
     assert_eq!(d.last_reply.as_deref(), Some("Looking."));
     assert_eq!(d.last_step.as_deref(), Some("Edit: login.rs"));
     assert_eq!((d.branch.as_deref(), d.model.as_deref()), (Some("fix"), Some("claude-x")));
@@ -100,7 +99,7 @@ fn a_step_never_shows_the_command() {
     let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"curl -H secret"}}]}}"#;
     fs::write(dir.join("s.jsonl"), line).unwrap();
     let d = details_in(&[tmp.path().to_path_buf()], "s", None).unwrap().unwrap();
-    assert_eq!(d.last_step.as_deref(), Some("Bash"));
+    assert_eq!(d.last_step.as_deref(), Some("A shell command"));
 }
 
 #[test]
@@ -129,7 +128,7 @@ fn subagents_are_listed_working_first_without_the_cut_off_ones() {
 #[test]
 fn only_the_session_that_was_shown_is_stopped() {
     let tmp = tempfile::tempdir().unwrap();
-    let running = || list_with(tmp.path(), |_| Ok(MAIN.into())).unwrap();
+    let running = || list_with(tmp.path(), tmp.path(), |_| Ok(MAIN.into())).unwrap();
     assert_eq!(still_running(running(), 2, "s2").unwrap().name.as_deref(), Some("Busy"));
     assert!(still_running(running(), 2, "s1").is_err());
     assert!(still_running(running(), 7, "s2").is_err());
@@ -162,11 +161,12 @@ fn a_message_counts_as_sent_only_when_it_was_accepted() {
         .to_string()
     };
     let ok = answer(r#"{"success":true,"message":"in that session's inbox"}"#);
-    assert!(delivered(&format!("{}\n{ok}", call("Hi \"you\"\nthere")), "Hi \"you\"\nthere").unwrap());
-    assert!(!delivered(&format!("{}\n{ok}", call("Hello")), "Hi").unwrap());
-    assert!(delivered(&format!("{}\n{}", call("Hi"), answer(r#"{"success":false}"#)), "Hi").is_err());
-    assert!(delivered(&call("Hi"), "Hi").is_err());
-    assert!(delivered("not signed in", "Hi").is_err());
+    assert!(delivered(&format!("{}\n{ok}", call("Hi \"you\"\nthere")), "uds:/s", "Hi \"you\"\nthere").unwrap());
+    assert!(!delivered(&format!("{}\n{ok}", call("Hello")), "uds:/s", "Hi").unwrap());
+    assert!(delivered(&format!("{}\n{}", call("Hi"), answer(r#"{"success":false}"#)), "uds:/s", "Hi").is_err());
+    assert!(delivered(&call("Hi"), "uds:/s", "Hi").is_err());
+    assert!(delivered(&format!("{}\n{ok}", call("Hi")), "uds:/other", "Hi").is_err());
+    assert!(delivered("not signed in", "uds:/s", "Hi").is_err());
 }
 
 #[test]
@@ -183,4 +183,143 @@ fn a_message_from_another_session_shows_as_the_latest_request() {
     fs::write(dir.join("s.jsonl"), lines.join("\n")).unwrap();
     let d = details_in(&[tmp.path().to_path_buf()], "s", None).unwrap().unwrap();
     assert_eq!((d.first_prompt.as_deref(), d.last_prompt.as_deref()), (Some("Start"), Some("Now the tests")));
+}
+
+#[test]
+fn a_profile_that_fails_or_an_odd_entry_hides_nothing_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["1-a@example.com", "2-b@example.com", "3-c@example.com"] {
+        fs::create_dir_all(tmp.path().join("desktop-sessions").join(name)).unwrap();
+    }
+    let agents = list_with(tmp.path(), tmp.path(), |profile| match profile {
+        None => Ok(r#"[{"pid": 1, "cwd": null, "status": "busy"}, {"cwd": "/w"}, 7]"#.into()),
+        Some(dir) if dir.ends_with("1-a@example.com") => Err(msg("broken")),
+        Some(dir) if dir.ends_with("2-b@example.com") => Ok("Usage: claude".into()),
+        Some(_) => Ok(r#"[{"pid": 3}, {"pid": 1}]"#.into()),
+    })
+    .unwrap();
+    assert_eq!(agents.iter().map(|a| (a.pid, a.profile.as_deref())).collect::<Vec<_>>(), [(1, None), (3, Some("c@example.com"))]);
+}
+
+#[test]
+fn two_profiles_of_one_email_keep_their_own_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions = tmp.path().join("desktop-sessions");
+    for name in ["1-a@example.com", "4-a@example.com"] {
+        fs::create_dir_all(sessions.join(name)).unwrap();
+    }
+    let agents = list_with(tmp.path(), tmp.path(), |profile| {
+        Ok(match profile {
+            None => "[]",
+            Some(dir) if dir.ends_with("1-a@example.com") => r#"[{"pid": 1}]"#,
+            Some(_) => r#"[{"pid": 4}]"#,
+        }
+        .into())
+    })
+    .unwrap();
+    for a in agents {
+        assert_eq!(a.home, Some(sessions.join(format!("{}-a@example.com", a.pid))));
+    }
+}
+
+#[test]
+fn the_helper_that_sends_messages_is_not_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let helper = tmp.path().join("agent-messages");
+    fs::create_dir_all(&helper).unwrap();
+    let text = serde_json::json!([{"pid": 1, "cwd": helper}, {"pid": 2, "cwd": tmp.path()}]).to_string();
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.clone())).unwrap();
+    assert_eq!(agents.iter().map(|a| a.pid).collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn a_sessions_own_file_adds_where_it_runs_and_its_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("sessions")).unwrap();
+    let write = |pid: u32, v: serde_json::Value| fs::write(tmp.path().join("sessions").join(format!("{pid}.json")), v.to_string()).unwrap();
+    write(1, serde_json::json!({"sessionId": "s1", "entrypoint": "claude-vscode", "status": "idle", "statusUpdatedAt": 5, "messagingSocketPath": "/s/1.sock"}));
+    write(2, serde_json::json!({"sessionId": "someone else", "entrypoint": "cli", "messagingSocketPath": "/s/2.sock"}));
+    write(3, serde_json::json!({"sessionId": "s3", "status": "busy", "statusUpdatedAt": 5, "messagingSocketPath": ""}));
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(MAIN.replace("waiting", "idle"))).unwrap();
+    let of = |pid| agents.iter().find(|a| a.pid == pid).unwrap();
+    assert_eq!((of(1).entrypoint.as_deref(), of(1).status_since), (Some("claude-vscode"), Some(5)));
+    assert_eq!((of(2).entrypoint.as_deref(), of(2).status_since), (None, None));
+    assert_eq!(of(3).status_since, None); // its file tells of another status
+    assert_eq!(address(tmp.path(), 1, "s1").as_deref(), Some("uds:/s/1.sock"));
+    assert_eq!(address(tmp.path(), 2, "s2"), None);
+    assert_eq!(address(tmp.path(), 3, "s3"), None);
+    assert_eq!(address(tmp.path(), 4, "s4"), None);
+}
+
+#[test]
+fn claude_stop_is_only_for_background_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = r#"[{"pid": 1, "id": "ab", "kind": "background"}, {"pid": 2, "id": "cd", "kind": "interactive"}, {"pid": 3, "kind": "background"}]"#;
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.into())).unwrap();
+    assert_eq!(agents.iter().map(background_id).collect::<Vec<_>>(), [Some("ab"), None, None]);
+}
+
+#[test]
+fn a_message_is_checked_before_it_is_sent() {
+    assert!(message(" \n ").is_err());
+    assert!(message(&"é".repeat(MESSAGE_MAX + 1)).is_err());
+    assert!(message(&"é".repeat(MESSAGE_MAX)).is_ok());
+    assert!(message("  Go on ").unwrap().starts_with("Go on\n\n"));
+}
+
+#[test]
+fn a_command_that_hangs_is_ended() {
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("ping");
+        c.args(["-n", "60", "127.0.0.1"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sleep");
+        c.arg("60");
+        c
+    };
+    let begun = std::time::Instant::now();
+    assert!(run(&mut cmd, "", std::time::Duration::from_millis(300)).unwrap().is_none());
+    assert!(begun.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn a_growing_transcript_is_read_on_and_a_new_one_from_the_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects").join("p");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("grow.jsonl");
+    let say = |text: &str| serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}).to_string();
+    let reply = || details_in(&[tmp.path().to_path_buf()], "grow", None).unwrap().unwrap().last_reply;
+    let (one, two) = (say("one"), say("two"));
+    fs::write(&file, format!("{one}\n{}", &two[..20])).unwrap();
+    assert_eq!(reply().as_deref(), Some("one"));
+    fs::write(&file, format!("{one}\n{two}")).unwrap();
+    assert_eq!(reply().as_deref(), Some("two"));
+    fs::write(&file, format!("{one}\n{two}\n{}\n", say("three"))).unwrap();
+    assert_eq!(reply().as_deref(), Some("three"));
+    fs::write(&file, format!("{one}\n")).unwrap();
+    assert_eq!(reply().as_deref(), Some("one"));
+}
+
+#[test]
+fn what_a_session_asks_for_is_its_one_step_without_a_result() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects").join("p");
+    fs::create_dir_all(&dir).unwrap();
+    let call = |id: &str, name: &str, about: &str| {
+        serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": {"description": about}}]}}).to_string()
+    };
+    let result = |id: &str| serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id}]}}).to_string();
+    let prompt = serde_json::json!({"type": "user", "origin": {"kind": "human"}, "message": {"content": "Go"}}).to_string();
+    let asking = |name: &str, lines: &[String]| {
+        fs::write(dir.join(format!("{name}.jsonl")), lines.join("\n")).unwrap();
+        details_in(&[tmp.path().to_path_buf()], name, None).unwrap().unwrap().asking
+    };
+    let (a, b) = (call("a", "Bash", "Run the tests"), call("b", "Bash", "Push"));
+    assert_eq!(asking("one", &[a.clone(), result("a"), b.clone()]).as_deref(), Some("Push"));
+    assert_eq!(asking("two", &[a.clone(), b.clone()]), None);
+    assert_eq!(asking("none", &[a.clone(), result("a")]), None);
+    assert_eq!(asking("cut", &[a, prompt, b]).as_deref(), Some("Push"));
+    assert_eq!(asking("sub", &[call("c", "Agent", "Look around")]), None);
 }

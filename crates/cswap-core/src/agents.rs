@@ -10,7 +10,13 @@
 //! The command sees only the config folder it runs with, so it is asked once
 //! for the main login and once for each profile that `session` made. That also
 //! tells which account a profile's session belongs to; the main login's follow
-//! the active account.
+//! the active account. A profile that can't be asked is left out, so it never
+//! hides the others.
+//!
+//! Each session also keeps `<config folder>/sessions/<pid>.json`. From it come
+//! its `entrypoint` (`cli` in a terminal, `claude-vscode` in VS Code) and
+//! `statusUpdatedAt`, when its `status` last changed (seen in 2.1.354 and
+//! 2.1.358). That file is Claude Code's own, so both are optional.
 //!
 //! A background session also has a short `id`, which `claude stop` takes. That
 //! command is for background sessions only, so any other one is stopped by
@@ -20,8 +26,10 @@
 //!
 //! A message reaches a session through Claude Code's `SendMessage` tool, which
 //! only a Claude can call: `send` runs a short `claude -p` that has that tool
-//! and no other. The address is `uds:` and the `messagingSocketPath` in the
-//! session's `<config folder>/sessions/<pid>.json`. Measured with 2.1.358 on
+//! and no other. It runs in a folder of its own under the data directory: a
+//! folder others can write to could bring settings along, and the folder is
+//! how `list` tells the helper from the person's sessions. The address is `uds:` and the `messagingSocketPath` in the
+//! session's file above. Measured with 2.1.358 on
 //! macOS: about 4 s, and the text arrives unchanged. The receiving Claude is
 //! told that it comes from another session: it acts on it, but the message
 //! can't answer a permission prompt or run a slash command, and a session that
@@ -35,6 +43,8 @@
 //! person sent is a `user` entry whose `origin.kind` is `human`; `isSidechain`
 //! marks a subagent's entries. A step is described by the tool's own
 //! description or file name, never by the command, which may hold a secret.
+//! While a permission prompt is open, the call that waits for it is in the
+//! transcript without a `tool_result` (measured with 2.1.358).
 //!
 //! Subagents are in the folder `<sessionId>/subagents` beside the transcript:
 //! `agent-<id>.meta.json` with a `description`, an `agentType` and, once it is
@@ -45,16 +55,16 @@
 use crate::{
     core::Core,
     error::{msg, IoContext, Result},
-    signin::{command_for, find_claude},
+    signin::{command_for, dropped_env, find_claude},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashSet,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{mpsc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -64,10 +74,8 @@ struct Listed {
     pid: u32,
     id: Option<String>,
     session_id: Option<String>,
-    #[serde(default)]
-    cwd: String,
-    #[serde(default)]
-    kind: String,
+    cwd: Option<String>,
+    kind: Option<String>,
     started_at: Option<i64>,
     name: Option<String>,
     status: Option<String>,
@@ -89,29 +97,57 @@ pub struct Agent {
     pub waiting_for: Option<String>,
     /// The account whose own profile it runs in. `None` for the main login.
     pub profile: Option<String>,
+    /// How it was started: `cli`, `claude-vscode`, or another value.
+    pub entrypoint: Option<String>,
+    /// When its status last changed.
+    pub status_since: Option<i64>,
+    /// That profile's config folder.
+    #[serde(skip)]
+    pub home: Option<PathBuf>,
 }
 
 /// Every running session, those that wait for the person first.
 pub fn list(core: &Core) -> Result<Vec<Agent>> {
-    let claude = find_claude(&core.paths.home)
-        .ok_or_else(|| msg("Claude Code wasn't found. Install it and try again."))?;
-    list_with(&core.store.root, |profile| ask(&claude, profile))
+    let claude = claude(core)?;
+    list_with(&core.store.root, &core.paths.config_home(), |profile| ask(&claude, profile))
 }
 
-/// Processes of `send` that are running now: they are sessions too, and would
-/// flash up in the list.
-static HELPERS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+fn claude(core: &Core) -> Result<PathBuf> {
+    find_claude(&core.paths.home).ok_or_else(|| msg("Claude Code wasn't found. Install it and try again."))
+}
+
+/// Where `send` runs its helper.
+fn helper_dir(root: &Path) -> PathBuf {
+    root.join("agent-messages")
+}
 
 /// `list`, with the call to Claude Code behind `ask` so tests don't run it.
-/// `ask` gets the profile folder, or `None` for the main login.
-pub fn list_with(root: &Path, ask: impl Fn(Option<&Path>) -> Result<String>) -> Result<Vec<Agent>> {
-    let mut agents = parse(&ask(None)?, None)?;
-    for (dir, email) in profiles(root) {
-        agents.extend(parse(&ask(Some(&dir))?, Some(&email))?);
+/// `ask` gets the profile folder, or `None` for the main login, whose config
+/// folder is `main`.
+pub fn list_with(
+    root: &Path,
+    main: &Path,
+    ask: impl Fn(Option<&Path>) -> Result<String> + Sync,
+) -> Result<Vec<Agent>> {
+    let profiles = profiles(root);
+    let ask = &ask;
+    // All at once, so a slow profile doesn't add to the others' time.
+    let (first, others) = std::thread::scope(|s| {
+        let others: Vec<_> = profiles.iter().map(|(dir, _)| s.spawn(move || ask(Some(dir)))).collect();
+        (ask(None), others.into_iter().map(|t| t.join()).collect::<Vec<_>>())
+    });
+    let mut agents = parse(&first?, None, main)?;
+    for ((dir, email), answer) in profiles.iter().zip(others) {
+        if let Ok(Ok(text)) = answer {
+            agents.extend(parse(&text, Some(email), dir).unwrap_or_default());
+        }
     }
+    let helpers = std::fs::canonicalize(helper_dir(root)).ok();
     let mut seen = HashSet::new();
-    let helpers = HELPERS.lock().unwrap().clone();
-    agents.retain(|a| seen.insert(a.pid) && !helpers.contains(&a.pid));
+    agents.retain(|a| {
+        let helper = helpers.is_some() && std::fs::canonicalize(&a.folder).ok() == helpers;
+        !helper && seen.insert(a.pid)
+    });
     let rank = |a: &Agent| match a.status.as_deref() {
         Some("waiting") => 0,
         Some("idle") => 2,
@@ -138,40 +174,107 @@ fn profiles(root: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-fn ask(claude: &Path, profile: Option<&Path>) -> Result<String> {
+/// `claude` for the main login, or for a profile's own. A profile's drops the
+/// variables that would make Claude Code use another login instead.
+fn claude_for(claude: &Path, profile: Option<&Path>) -> Command {
     let mut cmd = command_for(claude);
-    cmd.args(["agents", "--json"]).stdin(Stdio::null());
     if let Some(dir) = profile {
+        for name in dropped_env() {
+            cmd.env_remove(name);
+        }
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let out = cmd.output().ctx(|| "could not ask Claude Code for its agents".into())?;
-    if !out.status.success() {
-        return Err(too_old());
+    cmd
+}
+
+/// Run `cmd` with `input` on its standard input. Whether it succeeded and what
+/// it printed, or `None` when it took longer than `limit` and was ended.
+pub fn run(cmd: &mut Command, input: &str, limit: Duration) -> Result<Option<(bool, String)>> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ctx(|| "could not start Claude Code".into())?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        let _ = tx.send(String::from_utf8_lossy(&out).into_owned());
+    });
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let begun = Instant::now();
+    loop {
+        match child.try_wait() {
+            // Something it started may still hold the pipe, so don't wait for
+            // the pipe to close for ever.
+            Ok(Some(status)) => {
+                let out = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+                return Ok(Some((status.success(), out)));
+            }
+            Ok(None) if begun.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                // On Windows `claude` may be a batch file: end what it runs too.
+                if cfg!(windows) {
+                    let _ = quietly("taskkill", &["/PID", &child.id().to_string(), "/T", "/F"]);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        }
+    }
+}
+
+fn ask(claude: &Path, profile: Option<&Path>) -> Result<String> {
+    let mut cmd = claude_for(claude, profile);
+    cmd.args(["agents", "--json"]);
+    match run(&mut cmd, "", Duration::from_secs(10))? {
+        Some((true, out)) => Ok(out),
+        Some((false, _)) => Err(too_old()),
+        None => Err(msg("Claude Code took too long to list its agents.")),
+    }
 }
 
 fn too_old() -> crate::Error {
     msg("Claude Code didn't list its agents. Update Claude Code and try again.")
 }
 
-fn parse(text: &str, profile: Option<&str>) -> Result<Vec<Agent>> {
-    let listed: Vec<Listed> = serde_json::from_str(text.trim()).map_err(|_| too_old())?;
+fn parse(text: &str, profile: Option<&str>, home: &Path) -> Result<Vec<Agent>> {
+    let listed: Vec<Value> = serde_json::from_str(text.trim()).map_err(|_| too_old())?;
     Ok(listed
         .into_iter()
-        .map(|l| Agent {
-            pid: l.pid,
-            id: l.id,
-            session_id: l.session_id,
-            name: l.name.filter(|n| !n.trim().is_empty()),
-            folder: l.cwd,
-            kind: l.kind,
-            started_at: l.started_at,
-            status: l.status,
-            waiting_for: l.waiting_for,
-            profile: profile.map(str::to_string),
+        // An entry without a process is nothing that can be shown or stopped.
+        .filter_map(|entry| serde_json::from_value::<Listed>(entry).ok())
+        .map(|l| {
+            let file = l.session_id.as_deref().and_then(|id| session_file(home, l.pid, id)).unwrap_or_default();
+            Agent {
+                pid: l.pid,
+                id: l.id,
+                session_id: l.session_id,
+                name: l.name.filter(|n| !n.trim().is_empty()),
+                folder: l.cwd.unwrap_or_default(),
+                kind: l.kind.unwrap_or_default(),
+                started_at: l.started_at,
+                status_since: file["statusUpdatedAt"].as_i64().filter(|_| file["status"].as_str() == l.status.as_deref()),
+                status: l.status,
+                waiting_for: l.waiting_for,
+                profile: profile.map(str::to_string),
+                entrypoint: file["entrypoint"].as_str().map(str::to_string),
+                home: profile.map(|_| home.to_path_buf()),
+            }
         })
         .collect())
+}
+
+/// The file session `session_id` keeps while it runs as `pid`.
+fn session_file(home: &Path, pid: u32, session_id: &str) -> Option<Value> {
+    let text = std::fs::read(home.join("sessions").join(format!("{pid}.json"))).ok()?;
+    let session: Value = serde_json::from_slice(&text).ok()?;
+    (session["sessionId"] == session_id).then_some(session)
 }
 
 /// Stop session `session_id`, seen running as `pid`. Its conversation is kept.
@@ -179,18 +282,14 @@ pub fn stop(core: &Core, pid: u32, session_id: &str) -> Result<()> {
     // Look again: since the window drew it, the session may have ended and its
     // process id gone to another program.
     let agent = still_running(list(core)?, pid, session_id)?;
-    match agent.id.as_deref().filter(|_| agent.kind == "background") {
+    match background_id(&agent) {
         Some(id) => {
-            let claude = find_claude(&core.paths.home)
-                .ok_or_else(|| msg("Claude Code wasn't found. Install it and try again."))?;
-            let mut cmd = command_for(&claude);
-            cmd.args(["stop", id]).stdin(Stdio::null());
-            if let Some(dir) = profile_of(core, &agent)? {
-                cmd.env("CLAUDE_CONFIG_DIR", dir);
-            }
-            let out = cmd.output().ctx(|| "could not ask Claude Code to stop it".into())?;
-            if !out.status.success() {
-                return Err(msg("Claude Code couldn't stop this agent."));
+            let mut cmd = claude_for(&claude(core)?, agent.home.as_deref());
+            cmd.args(["stop", id]);
+            match run(&mut cmd, "", Duration::from_secs(20))? {
+                Some((true, _)) => {}
+                Some((false, _)) => return Err(msg("Claude Code couldn't stop this agent.")),
+                None => return Err(msg("Claude Code took too long to stop this agent.")),
             }
         }
         None => end_process(pid)?,
@@ -199,11 +298,9 @@ pub fn stop(core: &Core, pid: u32, session_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The profile folder `agent` runs in, `None` for the main login.
-fn profile_of(core: &Core, agent: &Agent) -> Result<Option<PathBuf>> {
-    let Some(email) = &agent.profile else { return Ok(None) };
-    let found = profiles(&core.store.root).into_iter().find(|(_, e)| e == email);
-    Ok(Some(found.ok_or_else(ended)?.0))
+/// What to call `claude stop` with, for a session it can stop.
+pub fn background_id(agent: &Agent) -> Option<&str> {
+    agent.id.as_deref().filter(|_| agent.kind == "background")
 }
 
 /// The longest message `send` takes, in characters.
@@ -213,9 +310,8 @@ pub const MESSAGE_MAX: usize = 4000;
 /// answers, and without this the agent tries to reply to it.
 const NO_REPLY: &str = "(Sent from claude-swap. Answer here in this session: the sender can't receive a reply.)";
 
-/// Send `text` to session `session_id`, seen running as `pid`. `false` when it
-/// was delivered but not word for word.
-pub fn send(core: &Core, pid: u32, session_id: &str, text: &str) -> Result<bool> {
+/// What is sent for `text`, once it is fit to send.
+pub fn message(text: &str) -> Result<String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(msg("Write a message first."));
@@ -223,66 +319,37 @@ pub fn send(core: &Core, pid: u32, session_id: &str, text: &str) -> Result<bool>
     if text.chars().count() > MESSAGE_MAX {
         return Err(msg(format!("Keep the message under {MESSAGE_MAX} characters.")));
     }
-    let text = format!("{text}\n\n{NO_REPLY}");
-    let agent = still_running(list(core)?, pid, session_id)?;
-    let profile = profile_of(core, &agent)?;
-    let home = profile.clone().unwrap_or_else(|| core.paths.config_home());
-    let to = address(&home, pid, session_id).ok_or_else(|| msg("This agent can't receive messages."))?;
-    let claude = find_claude(&core.paths.home)
-        .ok_or_else(|| msg("Claude Code wasn't found. Install it and try again."))?;
+    Ok(format!("{text}\n\n{NO_REPLY}"))
+}
 
-    let mut cmd = command_for(&claude);
+/// Send `text` to session `session_id`, seen running as `pid`. `false` when it
+/// was delivered but not word for word.
+pub fn send(core: &Core, pid: u32, session_id: &str, text: &str) -> Result<bool> {
+    let text = message(text)?;
+    let agent = still_running(list(core)?, pid, session_id)?;
+    let home = agent.home.clone().unwrap_or_else(|| core.paths.config_home());
+    let to = address(&home, pid, session_id).ok_or_else(|| msg("This agent can't receive messages."))?;
+    let folder = helper_dir(&core.store.root);
+    std::fs::create_dir_all(&folder).ctx(|| format!("could not create {}", folder.display()))?;
+
+    let mut cmd = claude_for(&claude(core)?, agent.home.as_deref());
     cmd.args(["-p", "--model", "haiku", "--setting-sources", "project", "--strict-mcp-config"])
         .args(["--no-session-persistence", "--output-format", "stream-json", "--verbose"])
         .args(["--tools", "SendMessage", "--allowedTools", "SendMessage"])
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Some(dir) = &profile {
-        cmd.env("CLAUDE_CONFIG_DIR", dir);
-    }
-    let mut child = cmd.spawn().ctx(|| "could not start Claude Code".into())?;
-    let helper = child.id();
-    HELPERS.lock().unwrap().push(helper);
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        String::from_utf8_lossy(&out).into_owned()
-    });
+        .current_dir(&folder);
     // On standard input, so the message shows in no process list.
     let mark = format!("----{:016x}", fastrand::u64(..));
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(request(&to, &text, &mark).as_bytes());
-    }
-    let begun = Instant::now();
-    let finished = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break true,
-            Ok(None) if begun.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(100)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
-            }
-        }
-    };
-    HELPERS.lock().unwrap().retain(|p| *p != helper);
-    if !finished {
+    let Some((_, out)) = run(&mut cmd, &request(&to, &text, &mark), Duration::from_secs(60))? else {
         return Err(msg("Sending took too long. Check the agent before you send it again."));
-    }
-    let exact = delivered(&reader.join().unwrap_or_default(), &text)?;
+    };
+    let exact = delivered(&out, &to, &text)?;
     core.log(format!("Sent a message to the agent {}", agent.name.as_deref().unwrap_or("without a name")), "You");
     Ok(exact)
 }
 
-fn address(home: &Path, pid: u32, session_id: &str) -> Option<String> {
-    let text = std::fs::read(home.join("sessions").join(format!("{pid}.json"))).ok()?;
-    let session: Value = serde_json::from_slice(&text).ok()?;
-    if session["sessionId"] != session_id {
-        return None;
-    }
+/// Where `SendMessage` reaches a session.
+pub fn address(home: &Path, pid: u32, session_id: &str) -> Option<String> {
+    let session = session_file(home, pid, session_id)?;
     session["messagingSocketPath"].as_str().filter(|p| !p.is_empty()).map(|p| format!("uds:{p}"))
 }
 
@@ -295,14 +362,14 @@ fn request(to: &str, text: &str, mark: &str) -> String {
     )
 }
 
-/// Whether the helper's `stream-json` output shows `text` handed over, and
-/// word for word.
-pub fn delivered(output: &str, text: &str) -> Result<bool> {
+/// Whether the helper's `stream-json` output shows `text` handed over to `to`,
+/// and word for word.
+pub fn delivered(output: &str, to: &str, text: &str) -> Result<bool> {
     let mut sent = None;
     let mut accepted = false;
     for entry in output.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
         for block in entry["message"]["content"].as_array().into_iter().flatten() {
-            if block["type"] == "tool_use" && block["name"] == "SendMessage" {
+            if block["type"] == "tool_use" && block["name"] == "SendMessage" && block["input"]["to"] == to {
                 sent = block["input"]["message"].as_str().map(|m| m.trim() == text);
             }
             if block["type"] == "tool_result" && block["is_error"] != true {
@@ -329,30 +396,34 @@ fn ended() -> crate::Error {
     msg("This agent has already ended.")
 }
 
+/// Run a system command without showing anything. Whether it succeeded.
+fn quietly(program: &str, args: &[&str]) -> Result<bool> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.status().map(|s| s.success()).ctx(|| format!("could not run {program}"))
+}
+
 /// Ask a process to exit and wait until it has. Windows has no such request
 /// for a console program, so there it is ended outright.
 pub fn end_process(pid: u32) -> Result<()> {
     let pid = pid.to_string();
-    let run = |program: &str, args: &[&str]| {
-        let mut cmd = Command::new(program);
-        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd.status().map(|s| s.success()).ctx(|| "could not stop the agent".into())
+    let asked = if cfg!(windows) {
+        quietly("taskkill", &["/PID", &pid, "/F"])?
+    } else {
+        quietly("kill", &["-TERM", &pid])?
     };
-    if cfg!(windows) {
-        return if run("taskkill", &["/PID", &pid, "/F"])? { Ok(()) } else { Err(msg("The agent couldn't be stopped.")) };
-    }
-    if !run("kill", &["-TERM", &pid])? {
+    if !asked {
         return Err(msg("The agent couldn't be stopped."));
     }
-    let asked = Instant::now();
-    while run("kill", &["-0", &pid])? {
-        if asked.elapsed() > Duration::from_secs(8) {
+    let begun = Instant::now();
+    while !cfg!(windows) && quietly("kill", &["-0", &pid])? {
+        if begun.elapsed() > Duration::from_secs(8) {
             return Err(msg("The agent was asked to stop but is still running."));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -366,13 +437,18 @@ pub struct Details {
     pub first_prompt: Option<String>,
     /// The newest prompt, or message from another session, after the first.
     pub last_prompt: Option<String>,
-    pub prompts: usize,
     pub last_reply: Option<String>,
     pub last_step: Option<String>,
     pub branch: Option<String>,
     pub model: Option<String>,
     /// Working ones first, then the newest.
     pub subagents: Vec<Subagent>,
+    /// The one step without a result yet: while the session waits for a
+    /// permission, what it wants to do. `None` when it can't be told.
+    pub asking: Option<String>,
+    /// Steps without a result, by tool call id.
+    #[serde(skip)]
+    open: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -405,17 +481,49 @@ pub fn details_in(homes: &[PathBuf], id: &str, since: Option<i64>) -> Result<Opt
         .map(|e| e.path().join(&file))
         .find(|p| p.is_file());
     let Some(path) = found else { return Ok(None) };
-    let transcript = std::fs::File::open(&path).ctx(|| "could not read the session".into())?;
-    let mut d = Details::default();
-    for line in BufReader::new(transcript).split(b'\n') {
-        let line = line.ctx(|| "could not read the session".into())?;
-        // The last line may still be being written; it counts next time.
+    let mut d = read_transcript(&path)?;
+    d.subagents = subagents(&path.with_extension("").join("subagents"), since.unwrap_or(0));
+    d.asking = match &d.open[..] {
+        // A subagent's own prompt shows up as the call that started it.
+        [(_, step)] if !["Agent", "Task"].contains(&step.split(':').next().unwrap_or("")) => Some(step.clone()),
+        _ => None,
+    };
+    Ok(Some(d))
+}
+
+/// The transcript read last, how far, and what it said up to there. The window
+/// asks about one session again and again, and a transcript can reach 100 MB.
+static READ: Mutex<Option<(PathBuf, u64, Details)>> = Mutex::new(None);
+
+fn read_transcript(path: &Path) -> Result<Details> {
+    let problem = || "could not read the session".to_string();
+    let mut file = std::fs::File::open(path).ctx(problem)?;
+    let size = file.metadata().ctx(problem)?.len();
+    let mut last = READ.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut at, mut d) = match last.take() {
+        Some((p, at, d)) if p == path && at <= size => (at, d),
+        _ => (0, Details::default()),
+    };
+    file.seek(SeekFrom::Start(at)).ctx(problem)?;
+    let mut lines = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = lines.read_until(b'\n', &mut line).ctx(problem)?;
+        let whole = line.ends_with(b"\n");
+        if !whole {
+            // The last line may still be being written: use it if it is
+            // complete, and read it again next time.
+            *last = Some((path.to_path_buf(), at, d.clone()));
+        }
         if let Ok(entry) = serde_json::from_slice::<Value>(&line) {
             d.read(&entry);
         }
+        if !whole {
+            return Ok(d);
+        }
+        at += n as u64;
     }
-    d.subagents = subagents(&path.with_extension("").join("subagents"), since.unwrap_or(0));
-    Ok(Some(d))
 }
 
 fn subagents(dir: &Path, since: i64) -> Vec<Subagent> {
@@ -452,10 +560,15 @@ impl Details {
             return;
         }
         let content = &entry["message"]["content"];
+        for block in content.as_array().into_iter().flatten() {
+            if let (true, Some(id)) = (block["type"] == "tool_result", block["tool_use_id"].as_str()) {
+                self.open.retain(|(open, _)| open != id);
+            }
+        }
         match entry["type"].as_str() {
             Some("user") if entry["origin"]["kind"] == "human" || entry["origin"]["kind"] == "peer" => {
                 let Some(text) = text_of(content) else { return };
-                self.prompts += 1;
+                self.open.clear(); // a call cut off before this never got a result
                 if self.first_prompt.is_none() {
                     self.first_prompt = Some(text);
                 } else {
@@ -467,7 +580,11 @@ impl Details {
                     self.last_reply = Some(text);
                 }
                 let tools = content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use");
-                if let Some(step) = tools.last().and_then(step_of) {
+                for tool in tools {
+                    let Some(step) = step_of(tool) else { continue };
+                    if let Some(id) = tool["id"].as_str() {
+                        self.open.push((id.to_string(), step.clone()));
+                    }
                     self.last_step = Some(step);
                 }
                 if let Some(model) = entry["message"]["model"].as_str().filter(|m| !m.starts_with('<')) {
@@ -539,6 +656,9 @@ fn step_of(tool: &Value) -> Option<String> {
         path.rsplit(['/', '\\']).next().map(str::to_string)
     });
     Some(match about {
+        // A command's description says it all.
+        Some(about) if name == "Bash" => clip(about.trim(), 160),
+        None if name == "Bash" => "A shell command".to_string(),
         Some(about) => format!("{name}: {}", clip(about.trim(), 160)),
         None => name.to_string(),
     })

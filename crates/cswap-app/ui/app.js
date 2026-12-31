@@ -37,6 +37,18 @@ const demoBackend = () => {
     active, liveEmail: accounts.find((a) => a.number === active).email, liveUnsaved: false, settings, log, dataDir: "~/.claude-swap-backup",
   });
   const stopped = [];
+  const demoDetails = {
+    "demo-1": { firstPrompt: "People get stuck in a loop after signing in with an expired session. Find out why and fix it.", lastPrompt: "Good. Add a test for the expired case too.",
+      lastReply: "The redirect kept the old session cookie, so the sign-in page sent people straight back. I now clear it first, and I'm adding a test that starts with an expired session.",
+      lastStep: "Run the sign-in tests", asking: "Run the sign-in tests", branch: "fix/login-loop",
+      subagents: [{ about: "Find every redirect", kind: "Explore", finished: true }, { about: "Check cookie rules", kind: "web-fetch", finished: true }] },
+    "demo-2": { firstPrompt: "Move us to the latest version of the test runner.", lastReply: "The upgrade is in. Two tests use an option that is gone, so I'm rewriting them.", lastStep: "Edit: cart.test.js", branch: "test-runner" },
+    "demo-3": { firstPrompt: "Let people export any report as CSV.", lastPrompt: "Use the same column order as the page.",
+      lastReply: "The export button is on every report. I'm matching the column order now.", lastStep: "Edit: export.rs", branch: "csv-export",
+      subagents: [{ about: "Find every report query", kind: "Explore", finished: false }, { about: "Check CSV quoting rules", kind: "web-fetch", finished: true }] },
+    "demo-4": { firstPrompt: "Check our dependencies for updates and security fixes.", lastReply: "Three updates are safe to take. I'm reading the notes of the fourth.", lastStep: "Read: CHANGELOG.md" },
+    "demo-5": { firstPrompt: "Draft the release notes for this month.", lastReply: "The draft is in notes/december.md. Tell me what to change.", lastStep: "Write: december.md" },
+  };
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   return {
     invoke: async (cmd, args = {}) => {
@@ -59,19 +71,13 @@ const demoBackend = () => {
         case "send_to_agent": await wait(1500); return true;
         case "stop_agent": stopped.push(args.pid); return null;
         case "list_agents": return [
-          { pid: 1, sessionId: "demo-1", name: "Fix login redirect loop", folder: "/home/me/web-shop", kind: "interactive", startedAt: now - 12 * 60e3, status: "waiting", waitingFor: "permission prompt", profile: null },
-          { pid: 2, sessionId: "demo-2", name: "Upgrade test runner", folder: "/home/me/web-shop", kind: "interactive", startedAt: now - 8 * 60e3, status: "busy", waitingFor: null, profile: "personal@example.com" },
-          { pid: 3, sessionId: "demo-3", name: "Add CSV export to reports", folder: "/home/me/billing-api", kind: "interactive", startedAt: now - 34 * 60e3, status: "busy", waitingFor: null, profile: null },
-          { pid: 4, sessionId: "demo-4", name: "Nightly dependency check", folder: "/home/me/infra", kind: "background", startedAt: now - 65 * 60e3, status: "busy", waitingFor: null, profile: null },
-          { pid: 5, sessionId: "demo-5", name: "Draft release notes", folder: "/home/me/docs-site", kind: "interactive", startedAt: now - 3.1 * H, status: "idle", waitingFor: null, profile: null },
+          { pid: 1, sessionId: "demo-1", name: "Fix login redirect loop", folder: "/home/me/web-shop", kind: "interactive", entrypoint: "claude-vscode", startedAt: now - 12 * 60e3, status: "waiting", statusSince: now - 2 * 60e3, waitingFor: "permission prompt", profile: null },
+          { pid: 2, sessionId: "demo-2", name: "Upgrade test runner", folder: "/home/me/web-shop", kind: "interactive", entrypoint: "cli", startedAt: now - 8 * 60e3, status: "busy", statusSince: now - 60e3, waitingFor: null, profile: "personal@example.com" },
+          { pid: 3, sessionId: "demo-3", name: "Add CSV export to reports", folder: "/home/me/billing-api", kind: "interactive", entrypoint: "claude-vscode", startedAt: now - 34 * 60e3, status: "busy", statusSince: now - 6 * 60e3, waitingFor: null, profile: null },
+          { pid: 4, sessionId: "demo-4", name: "Nightly dependency check", folder: "/home/me/infra", kind: "background", entrypoint: "cli", startedAt: now - 65 * 60e3, status: "busy", statusSince: now - 14 * 60e3, waitingFor: null, profile: null },
+          { pid: 5, sessionId: "demo-5", name: "Draft release notes", folder: "/home/me/docs-site", kind: "interactive", entrypoint: "cli", startedAt: now - 3.1 * H, status: "idle", statusSince: now - H, waitingFor: null, profile: null },
         ].filter((a) => !stopped.includes(a.pid));
-        case "agent_details": return args.id === "demo-5" ? null : {
-          firstPrompt: "People get stuck in a loop after signing in with an expired session. Find out why and fix it.",
-          lastPrompt: "Good. Add a test for the expired case too.", prompts: 3,
-          lastReply: "The redirect kept the old session cookie, so the sign-in page sent people straight back. I now clear it first, and I'm adding a test that starts with an expired session.",
-          lastStep: "Bash: Run the sign-in tests", branch: "fix/login-loop", model: "claude-opus-5-6",
-          subagents: [{ about: "Find every redirect", kind: "Explore", finished: false }, { about: "Check cookie rules", kind: "web-fetch", finished: true }],
-        };
+        case "agent_details": return { model: "claude-opus-5-6", branch: "main", subagents: [], ...demoDetails[args.id] };
         case "open_terminal":
         case "open_vscode": return accounts.find((a) => a.number === args.number).email;
         case "pick_folder": return args.start || "~/projects/demo";
@@ -123,7 +129,8 @@ let toastTimer;
 function toast(text, isError = false) {
   const t = $("#toast");
   t.textContent = text;
-  t.className = "toast" + (isError ? " err" : "");
+  // In the agents view the message box is in the usual corner.
+  t.className = "toast" + (isError ? " err" : "") + (view === "agents" ? " up" : "");
   t.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (t.hidden = true), isError ? 7000 : 4000);
@@ -321,7 +328,7 @@ function nowLine(s) {
 
 function viewSessions() {
   const usable = snap.accounts.filter((a) => a.status === "ok" || a.status === "inference-only");
-  return `<header class="top"><div><h1>Sessions</h1><p class="sub">Run two accounts at once. A session opens Claude Code in a new terminal, or a VS Code window, as the account you pick. Everything else stays on the active account.</p></div></header>
+  return `<header class="top"><div><h1>Sessions</h1><p class="sub">Run two accounts at once. A session opens Claude Code in a new terminal, or a VS Code window, as the account you pick. Everything else stays on the active account. What is already running is under <a href="#agents">Agents</a>.</p></div></header>
     <section class="panel">
       <div class="cols" style="gap:14px;align-items:end">
         <div class="field" style="margin:0"><label for="s-acct" style="display:block;margin-bottom:4px">Account</label>
@@ -342,28 +349,45 @@ function viewSessions() {
       </ul></section>`;
 }
 
-let agents = null;
-let agentsError = null;
-let agentsBusy = false;
+let agents = null; // the last list that arrived
+let agentsError = null; // why the newest request failed
+let agentsBusy = null; // the request that is running
 let agentFilter = "all";
-let openAgent = null; // the session id of the agent in the side panel
+let openAgent = null; // the key of the agent in the side panel
 let agentInfo = null; // its details; undefined while loading, null when it has none
 let agentInfoError = null;
+let agentInfoBusy = null; // the key its details are being asked for
 let subsOpen = false; // the panel's subagents are unfolded
+const drafts = {}; // key -> what is typed for it and not sent yet
+const sent = {}; // key -> the message it was sent and hasn't read yet
+let sendingTo = null;
 
-/** Ask what is running, and redraw what shows it. One request at a time. */
-async function loadAgents() {
-  if (agentsBusy) return;
-  agentsBusy = true;
+// One session can run in two places at once, so its id alone doesn't tell
+// which: the process does.
+const agentKey = (a) => `${a.pid}-${a.sessionId ?? ""}`;
+const pickedAgent = () => (openAgent && agents?.find((a) => agentKey(a) === openAgent)) || null;
+const narrow = () => matchMedia("(max-width: 760px)").matches;
+
+/** Ask what is running, and redraw what shows it. One request at a time;
+ *  with `fresh`, one that starts after whatever is running now. */
+async function loadAgents(fresh) {
+  if (agentsBusy) {
+    if (!fresh) return;
+    await agentsBusy;
+    return loadAgents(true);
+  }
+  let done;
+  agentsBusy = new Promise((ok) => { done = ok; });
   try {
     agents = await call("list_agents");
     agentsError = null;
+    if (openAgent && !pickedAgent()) openAgent = null; // it has ended
   } catch (e) {
-    agents = null;
     agentsError = String(e);
+  } finally {
+    agentsBusy = null;
+    done();
   }
-  if (openAgent && view === "agents") await loadAgentInfo();
-  agentsBusy = false;
   const waiting = (agents || []).filter((a) => a.status === "waiting").length;
   // The robot in the sidebar looks around while an agent is working.
   $('.side a[data-view="agents"]').classList.toggle("working", (agents || []).some((a) => a.status === "busy"));
@@ -371,77 +395,148 @@ async function loadAgents() {
   badge.hidden = !waiting;
   badge.textContent = waiting;
   badge.setAttribute("aria-label", `${waiting} need you`);
+  if (view !== "agents") return;
+  if (!dialog.open) render();
+  loadAgentInfo();
+}
+
+/** Ask about the picked agent, apart from the list so neither waits. */
+async function loadAgentInfo() {
+  const a = pickedAgent();
+  const key = openAgent;
+  if (!a || agentInfoBusy === key) return;
+  agentInfoBusy = key;
+  let info = null, error = null;
+  try { info = await call("agent_details", { id: a.sessionId, since: a.startedAt ?? null }); } catch (e) { error = String(e); }
+  if (agentInfoBusy === key) agentInfoBusy = null;
+  if (key !== openAgent) return; // another one was picked meanwhile
+  agentInfo = info;
+  agentInfoError = error;
+  if (sent[key] && (info?.lastPrompt ?? info?.firstPrompt) !== sent[key].before) delete sent[key];
   if (view === "agents" && !dialog.open) render();
 }
 
-async function loadAgentInfo() {
-  const id = openAgent;
-  let info = null, error = null;
-  try { info = await call("agent_details", { id, since: agents?.find((a) => a.sessionId === id)?.startedAt ?? null }); } catch (e) { error = String(e); }
-  if (id === openAgent) { agentInfo = info; agentInfoError = error; } // else another one was picked meanwhile
+function closeAgent() {
+  const key = openAgent;
+  openAgent = null;
+  render();
+  const row = document.getElementById(`a-${key}`);
+  row?.focus({ preventScroll: true });
+  if (narrow()) row?.scrollIntoView({ block: "center" });
 }
 
-async function toggleAgent(id) {
-  openAgent = openAgent === id ? null : id;
+function pickAgent(key) {
+  if (openAgent === key) return closeAgent();
+  openAgent = key;
   agentInfo = undefined;
-  subsOpen = false;
   agentInfoError = null;
+  subsOpen = false;
   render();
-  if (openAgent) { await loadAgentInfo(); if (view === "agents") render(); }
   // In a narrow window the panel is below the list.
-  if (openAgent && matchMedia("(max-width: 760px)").matches) $(".about")?.scrollIntoView();
+  if (narrow()) $(".about")?.scrollIntoView();
+  loadAgentInfo();
+}
+
+const agentStates = { waiting: ["warn", "Needs you"], busy: ["active", "Working"], idle: ["muted", "Idle"] };
+const waitingFor = (a) => (a.waitingFor === "permission prompt" ? "needs your approval" : a.waitingFor ? `waiting for: ${a.waitingFor}` : "waiting for your answer");
+const agentPlace = (a) => (a.kind === "background" ? "In the background" : { cli: "Terminal", "claude-vscode": "VS Code" }[a.entrypoint]);
+const subagentKinds = { Explore: "Searches the code", Plan: "Plans the work", "web-fetch": "Reads web pages", "general-purpose": "General helper", fork: "Copy of this agent" };
+
+// The robot looks around while it works and blinks now and then when idle; a
+// hand waves when the agent needs an answer.
+const agentIcons = {
+  busy: `<svg class="bot-busy" width="13" height="13" viewBox="0 0 13 13" aria-hidden="true"><rect x="1" y="4" width="11" height="8" rx="2.4"/><path d="M6.5 4V1.4"/><g class="bot-look"><path class="bot-eyes" d="M4.6 7.4v1.5M8.4 7.4v1.5"/></g></svg>`,
+  idle: `<svg class="bot-idle" width="15" height="14" viewBox="0 0 15 14" aria-hidden="true"><path d="M7.5 3V1.2"/><rect x="1" y="3" width="13" height="10" rx="3.2"/><g class="bot-eyes"><rect x="4.2" y="6" width="2" height="4" rx="1"/><rect x="8.8" y="6" width="2" height="4" rx="1"/></g></svg>`,
+  waiting: `<svg class="hand" width="12" height="14" viewBox="0 0 12 14" aria-hidden="true"><path class="fingers" d="M3.6 8V3.4M5.6 7V1.6M7.6 7V2.1M9.6 8V3.8M3.7 9.8 1.4 7.6"/><path d="M2.9 7h7.4v2.6a3.6 3.6 0 0 1-3.7 3.6c-1.7 0-2.6-.7-3.7-2.4z"/></svg>`,
+};
+
+function agentTag(a) {
+  const [cls, label] = agentStates[a.status] || ["muted", a.status || "Running"];
+  return `<span class="tag state ${cls}">${agentIcons[a.status] || ""}${esc(label)}</span>`;
+}
+
+function lasted(ms) {
+  const min = Math.max(0, Math.floor((Date.now() - ms) / 60e3));
+  if (min < 60) return min < 1 ? "under 1m" : `${min}m`;
+  const h = Math.floor(min / 60);
+  return h < 24 ? `${h}h ${min % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+/** How long it has been in its state, or else since when it is open. */
+function agentTime(a) {
+  if (a.status && a.statusSince != null) return `for ${lasted(a.statusSince)}`;
+  return a.startedAt != null ? `open ${lasted(a.startedAt)}` : "";
 }
 
 function agentPanel(a) {
   const d = agentInfo;
   const item = (label, text, wide) => (text ? `<div${wide ? ' class="wide"' : ""}><dt>${label}</dt><dd>${esc(text)}</dd></div>` : "");
-  const facts = `<dl>${item("Folder", a.folder, true)}${item("Running", running(a.startedAt))}${item("Branch", d?.branch)}${item("Model", d?.model)}${item("Account", a.profile)}</dl>`;
+  const facts = `<dl>${item("Folder", a.folder, true)}${item("Account", a.profile, true)}${item("Where", agentPlace(a))}${item("Opened", a.startedAt != null && `${lasted(a.startedAt)} ago`)}${item("Branch", d?.branch)}${item("Model", d?.model)}</dl>`;
+  const mine = sent[openAgent] ? item("You sent this, and it hasn't read it yet. If it stays here, the agent may be asking you to approve it.", sent[openAgent].text, true) : "";
   let about = "";
   if (agentInfoError) about = `<p class="meta">${esc(agentInfoError)}</p>`;
   else if (d === undefined) about = `<p class="meta"><span class="spin"></span></p>`;
-  else if (!d || !(d.firstPrompt || d.lastReply)) about = `<p class="meta">Nothing has been said in this session yet.</p>`;
-  else about = `<dl>${item("Started with", d.firstPrompt, true)}${item("Latest request", d.lastPrompt, true)}${item("Latest reply", d.lastReply, true)}${item("Last step", d.lastStep, true)}</dl>`;
+  else if (!d || !(d.firstPrompt || d.lastReply)) about = mine ? `<dl>${mine}</dl>` : `<p class="meta">Nothing has been said in this session yet.</p>`;
+  else about = `<dl>${item("Started with", d.firstPrompt, true)}${item("Latest request", d.lastPrompt, true)}${mine}${item("Latest reply", d.lastReply, true)}${item("Last step", d.lastStep, true)}</dl>`;
   const subs = d?.subagents || [];
   const shown = subs.slice(0, 6);
   const live = subs.filter((s) => !s.finished).length;
+  const list = `<ul class="subs">${shown.map((s) => `<li><div><b>${esc(s.about)}</b>${s.kind && s.kind !== s.about ? `<div class="meta">${esc(subagentKinds[s.kind] || s.kind)}</div>` : ""}</div><span class="${s.finished ? "meta" : "live"}">${s.finished ? "Finished" : "Working"}</span></li>`).join("")}</ul>${subs.length > shown.length ? `<p class="meta">and ${subs.length - shown.length} more</p>` : ""}`;
   const subagents = subs.length
-    ? `<div><button class="fold" id="agent-subs" data-act="agent-subs" aria-expanded="${subsOpen}"><b>Subagents</b><span class="meta">${subs.length}${live ? ` · ${live} working` : ""}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>${!subsOpen ? "" : `<ul class="subs">${shown.map((s) => `<li><div><b>${esc(s.about)}</b>${s.kind && s.kind !== s.about ? `<div class="meta">${esc(s.kind)}</div>` : ""}</div><span class="${s.finished ? "meta" : "live"}">${s.finished ? "Finished" : "Working"}</span></li>`).join("")}</ul>${subs.length > shown.length ? `<p class="meta">and ${subs.length - shown.length} more</p>` : ""}`}</div>` : "";
-  return `<section class="panel about" aria-label="${esc(a.name || "Unnamed session")}">
-    <div class="about-head"><div>${agentTag(a)}<h2>${esc(a.name || "Unnamed session")}</h2>${a.status === "waiting" && a.waitingFor ? `<div class="meta">Waiting for: ${esc(a.waitingFor)}</div>` : ""}</div>
-      <button class="icon-btn" id="agent-close" data-act="agent-open" data-v="${esc(a.sessionId)}" aria-label="Close details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-    ${facts}${about}${subagents}
+    ? `<div><button class="fold" id="agent-subs" data-act="agent-subs" aria-expanded="${subsOpen}"><b>Subagents</b><span class="meta">${subs.length}${live ? ` · ${live} working` : ""}</span><span class="fold-end">${subsOpen ? "Hide" : "Show"}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></span></button>${subsOpen ? list : ""}</div>` : "";
+  const name = esc(a.name || "Unnamed session");
+  return `<section class="panel about" id="p-${esc(openAgent)}" aria-label="${name}">
+    <div class="about-head"><div>${agentTag(a)}<h2>${name}</h2></div>
+      <button class="icon-btn" id="agent-close" data-act="agent-close" aria-label="Close details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg><span>Back to list</span></button></div>
+    <div class="about-body" tabindex="0" role="region" aria-label="Details">${askNotice(a, d)}${facts}${about}${subagents}</div>
     ${messageBox(a)}
-    <div class="row"><button class="btn danger" id="agent-stop" data-act="agent-stop">Stop agent</button></div>
   </section>`;
 }
 
-const drafts = {}; // session id -> what is typed for it and not sent yet
-let sendingTo = null;
+/** What a waiting agent wants, and where to answer it. */
+function askNotice(a, d) {
+  if (a.status !== "waiting") return "";
+  const asks = a.waitingFor === "permission prompt";
+  const what = !asks ? `It is ${waitingFor(a)}` : d?.asking ? `It wants your permission: ${d.asking}` : "It needs your approval";
+  const where = { cli: "in its terminal", "claude-vscode": "in its VS Code window" }[a.kind !== "background" && a.entrypoint] || "in Claude Code";
+  return `<div class="notice warn"><div><b>${esc(what)}</b><div>Answer it ${where}.</div></div></div>`;
+}
 
 function messageBox(a) {
-  const busy = sendingTo === a.sessionId;
-  const note = a.status === "waiting"
-    ? "It is waiting for your answer, which a message can't give: answer it there. It reads this afterwards."
-    : "It arrives as a message from another Claude session. It can't approve permissions or run slash commands, and sending uses a little of your quota.";
+  const busy = sendingTo === openAgent;
+  const account = a.profile || snap.liveEmail;
+  const quota = account ? `a little of ${account}'s quota` : "a little quota";
+  const note = `${a.status === "waiting" ? "This can't answer what it is asking" : "It can't approve permissions or run slash commands"}. It arrives as a message from another Claude session and uses ${quota}.`;
   return `<div class="msg"><label for="agent-msg">Send a message</label>
-    <textarea id="agent-msg" rows="3" maxlength="4000" placeholder="What should it do next?" aria-describedby="agent-msg-note" ${busy ? "disabled" : ""}></textarea>
-    <div class="msg-foot"><span class="meta" id="agent-msg-note">${note}</span>
+    <p class="meta" id="agent-msg-note">${esc(note)}</p>
+    <textarea id="agent-msg" rows="2" maxlength="4000" placeholder="${a.status === "waiting" ? "What should it do after that?" : "What should it do next?"}" aria-describedby="agent-msg-note" ${busy ? "readonly" : ""}></textarea>
+    <div class="msg-foot"><button class="btn danger" id="agent-stop" data-act="agent-stop">Stop agent</button>
       <button class="btn primary" id="agent-send" data-act="agent-send" ${sendingTo ? "disabled" : ""}>${busy ? '<span class="spin"></span> Sending…' : "Send"}</button></div></div>`;
 }
 
 async function sendMessage() {
-  const a = agents?.find((x) => x.sessionId === openAgent);
-  const text = (drafts[openAgent] || "").trim();
+  const a = pickedAgent();
+  const key = openAgent;
+  const text = (drafts[key] || "").trim();
   if (!a || sendingTo) return;
   if (!text) { toast("Write a message first.", true); $("#agent-msg")?.focus(); return; }
-  sendingTo = a.sessionId;
+  const before = agentInfo?.lastPrompt ?? agentInfo?.firstPrompt;
+  sendingTo = key;
   render();
   const exact = await act(call("send_to_agent", { pid: a.pid, id: a.sessionId, text }), (same) =>
-    same ? "Message sent. If the agent doesn't react, it may be asking you to approve the message." : "Message sent, but the wording may have changed on the way.");
+    !same ? "Message sent, but the wording may have changed on the way."
+    : a.status === "waiting" ? "Message sent. The agent reads it once you have answered it." : "Message sent.");
   sendingTo = null;
-  if (exact !== undefined) delete drafts[a.sessionId];
-  if (view === "agents") render();
-  loadAgents();
+  if (exact !== undefined) {
+    sent[key] = { text, before };
+    delete drafts[key];
+    if (openAgent === key && $("#agent-msg")) $("#agent-msg").value = "";
+  }
+  if (view === "agents") {
+    render();
+    if (openAgent === key && [document.body, $("#agent-send")].includes(document.activeElement)) $("#agent-msg")?.focus({ preventScroll: true });
+  }
+  loadAgents(true);
 }
 
 function stopDialog(a) {
@@ -450,38 +545,23 @@ function stopDialog(a) {
     <div class="end"><button class="btn" data-act="close">Cancel</button><button class="btn warn" data-act="agent-stop-go" data-n="${a.pid}" data-v="${esc(a.sessionId)}">Stop agent</button></div></div>`);
 }
 
-function agentTag(a) {
-  const [cls, label] = agentStates[a.status] || ["muted", a.status || "Running"];
-  return `<span class="tag ${cls}">${esc(label)}</span>`;
-}
-
-const agentStates = { waiting: ["warn", "Needs you"], busy: ["active", "Working"], idle: ["muted", "Idle"] };
-
-function running(ms) {
-  if (ms == null) return "–";
-  const min = Math.max(0, Math.floor((Date.now() - ms) / 60e3));
-  if (min < 60) return min < 1 ? "just now" : `${min}m`;
-  const h = Math.floor(min / 60);
-  return h < 24 ? `${h}h ${min % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
-}
-
 function viewAgents() {
   const top = `<header class="top"><div><h1>Agents</h1><p class="sub">Every Claude Code session running on this computer, and what it is doing now.</p></div></header>`;
-  if (agentsError) return top + `<div class="notice warn">${esc(agentsError)}</div>`;
-  if (!agents) return top + `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Looking for agents…</p>`;
-  if (!agents.length) return top + `<section class="panel empty"><h2>No agents running</h2><p class="sub" style="margin:0 auto">Start Claude Code in a terminal or VS Code and it shows up here.</p></section>`;
+  const problem = `<div id="agents-problem">${agentsError ? `<div class="notice warn">${esc(agentsError)}${agents ? " This is the last list that arrived." : ""}</div>` : ""}</div>`;
+  if (!agents) return top + problem + (agentsError ? "" : `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Looking for agents…</p>`);
+  if (!agents.length) return top + problem + `<section class="panel empty"><h2>No agents running</h2><p class="sub" style="margin:0 auto">Start Claude Code in a terminal or VS Code and it shows up here.</p></section>`;
   const filters = [["all", "All"], ...Object.entries(agentStates).map(([k, [, label]]) => [k, label])]
     .map(([k, label]) => `<button class="filter" id="f-${k}" data-act="agent-filter" data-v="${k}" aria-pressed="${agentFilter === k}">${label} ${k === "all" ? agents.length : agents.filter((a) => a.status === k).length}</button>`).join("");
   const rows = agents.filter((a) => agentFilter === "all" || a.status === agentFilter).map((a) => {
     const folder = a.folder.split(/[\\/]/).filter(Boolean).pop() || a.folder;
-    const notes = [folder, a.status === "waiting" && a.waitingFor, a.kind === "background" && "background", a.profile && `as ${a.profile}`, running(a.startedAt)].filter(Boolean).join(" · ");
-    const open = a.sessionId != null && a.sessionId === openAgent;
-    return `<li><button class="agent" id="a-${esc(a.sessionId ?? a.pid)}" aria-pressed="${open}" ${a.sessionId ? `data-act="agent-open" data-v="${esc(a.sessionId)}"` : "disabled"}>
-      <span><b>${esc(a.name || "Unnamed session")}</b><span class="meta">${esc(notes)}</span></span>${agentTag(a)}</button></li>`;
+    const notes = [folder, a.status === "waiting" && waitingFor(a), a.kind === "background" && "in the background", a.profile && `as ${a.profile}`].filter(Boolean).join(" · ");
+    const key = esc(agentKey(a));
+    return `<li id="r-${key}"><button class="agent" id="a-${key}" aria-pressed="${agentKey(a) === openAgent}" ${a.sessionId ? `data-act="agent-open" data-v="${key}"` : "disabled"}>
+      <span><b>${esc(a.name || "Unnamed session")}</b><span class="meta">${esc(notes)}</span></span><span class="agent-end">${agentTag(a)}<span class="meta">${esc(agentTime(a))}</span></span></button></li>`;
   }).join("");
-  const picked = openAgent && agents.find((a) => a.sessionId === openAgent);
-  return top + `<div class="row" role="group" aria-label="Filter by state">${filters}</div>
-    <div class="agents${picked ? " split" : ""}">${rows ? `<ul>${rows}</ul>` : `<p class="meta" style="margin:0">No agents in this state right now.</p>`}${picked ? agentPanel(picked) : ""}</div>`;
+  const picked = pickedAgent();
+  return top + problem + `<div class="row" role="group" aria-label="Filter by state">${filters}</div>
+    <div class="agents${picked ? " split" : ""}"><ul>${rows || `<li class="meta" id="r-none">No agents in this state right now.</li>`}</ul>${picked ? agentPanel(picked) : ""}</div>`;
 }
 
 /** Ask for a folder, starting at the last one used. Null when cancelled. */
@@ -501,29 +581,47 @@ const opened = { open_terminal: (e) => `Opened Claude Code as ${e}.`, open_vscod
 function localStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
-let drawnAgents = null;
-
-let composing = false; // an input method is mid-word: a redraw would drop it
+let drawnAgents = false; // the page shows the agents view
 
 function render() {
-  if (composing) return;
   $("#side-status").innerHTML = sideStatus();
+  const main = $("#main");
   if (!snap) {
-    $("#main").innerHTML = `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Loading your accounts…</p>`;
+    main.innerHTML = `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Loading your accounts…</p>`;
+    drawnAgents = false;
     return;
   }
   const html = view === "auto" ? viewAuto() : view === "agents" ? viewAgents() : view === "sessions" ? viewSessions() : viewAccounts();
-  // The agents list redraws often: leave it alone when nothing changed, so
-  // selected text stays selected.
-  if (view === "agents" && html === drawnAgents) return;
-  drawnAgents = view === "agents" ? html : null;
-  const was = document.activeElement;
-  const caret = was?.id === "agent-msg" ? [was.selectionStart, was.selectionEnd, was.scrollTop] : null;
-  $("#main").innerHTML = html;
+  const focused = document.activeElement?.id;
+  if (view === "agents" && drawnAgents) {
+    const next = document.createElement("main");
+    next.innerHTML = html;
+    morph(main, next);
+  } else {
+    main.innerHTML = html;
+  }
+  drawnAgents = view === "agents";
   const box = $("#agent-msg");
-  if (box) box.value = drafts[openAgent] || "";
-  if (was?.id && document.getElementById(was.id)) document.getElementById(was.id).focus({ preventScroll: true });
-  if (box && caret) { box.setSelectionRange(caret[0], caret[1]); box.scrollTop = caret[2]; }
+  if (box && !box.value) box.value = drafts[openAgent] || "";
+  if (focused && document.activeElement?.id !== focused) document.getElementById(focused)?.focus({ preventScroll: true });
+}
+
+/** Make the children of `from` like those of `to`, touching only what differs.
+ *  The agents view redraws every few seconds: what is typed, selected or
+ *  scrolled in it stays as it is. */
+function morph(from, to) {
+  const next = [...to.childNodes];
+  const old = [...from.childNodes];
+  next.forEach((n, i) => {
+    const o = old[i];
+    if (!o) return from.append(n);
+    if (o.nodeName !== n.nodeName || o.id !== n.id) return o.replaceWith(n);
+    if (o.nodeType !== Node.ELEMENT_NODE) { if (o.data !== n.data) o.data = n.data; return; }
+    for (const { name } of [...o.attributes]) if (!n.hasAttribute(name)) o.removeAttribute(name);
+    for (const { name, value } of n.attributes) if (o.getAttribute(name) !== value) o.setAttribute(name, value);
+    if (o.nodeName !== "TEXTAREA") morph(o, n);
+  });
+  old.slice(next.length).forEach((o) => o.remove());
 }
 
 // ---- dialogs ---------------------------------------------------------------
@@ -654,19 +752,27 @@ document.addEventListener("click", async (ev) => {
       await act(call(cmd, { number: n, folder }), opened[cmd]);
       break;
     }
-    case "agent-open": await toggleAgent(el.dataset.v); break;
+    case "agent-open": pickAgent(el.dataset.v); break;
+    case "agent-close": closeAgent(); break;
     case "agent-subs": subsOpen = !subsOpen; render(); break;
     case "agent-send": await sendMessage(); break;
-    case "agent-stop": { const a = agents?.find((x) => x.sessionId === openAgent); if (a) stopDialog(a); break; }
+    case "agent-stop": { const a = pickedAgent(); if (a) stopDialog(a); break; }
     case "agent-stop-go": {
       const id = el.dataset.v;
       el.disabled = true; el.innerHTML = '<span class="spin"></span> Stopping…';
       await act(call("stop_agent", { pid: n, id }), "Agent stopped.");
-      closeDialog();
-      await loadAgents();
+      if (dialog.contains(el)) closeDialog(); // another dialog may be open by now
+      await loadAgents(true);
+      if (view === "agents" && !dialog.open && document.activeElement === document.body) $("#f-all")?.focus({ preventScroll: true });
       break;
     }
-    case "agent-filter": agentFilter = el.dataset.v; render(); break;
+    case "agent-filter": {
+      agentFilter = el.dataset.v;
+      const a = pickedAgent();
+      if (a && agentFilter !== "all" && a.status !== agentFilter) openAgent = null; // its draft is kept
+      render();
+      break;
+    }
     case "browse": {
       const folder = await pickFolder();
       if (folder) $("#s-dir").value = folder;
@@ -713,8 +819,6 @@ document.addEventListener("change", async (ev) => {
   if (id === "poll") await saveSettings({ pollSecs: Number(ev.target.value) });
 });
 
-document.addEventListener("compositionstart", () => { composing = true; });
-document.addEventListener("compositionend", () => { composing = false; });
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey) && ev.target.id === "agent-msg") { ev.preventDefault(); sendMessage(); }
   if (ev.key === "Escape" && openMenu !== null) { openMenu = null; render(); }
