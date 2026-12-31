@@ -1,7 +1,7 @@
 //! Listing running sessions, with canned `claude agents --json` output.
 
 use cswap_core::{
-    agents::{details_in, list_with},
+    agents::{details_in, end_process, list_with, still_running},
     error::msg,
 };
 use std::fs;
@@ -124,4 +124,27 @@ fn subagents_are_listed_working_first_without_the_cut_off_ones() {
     let seen: Vec<_> = d.subagents.iter().map(|s| (s.about.as_str(), s.finished)).collect();
     assert_eq!(seen, [("fork", false), ("Newer and done", true), ("Old and done", true)]);
     assert_eq!(d.subagents[1].kind.as_deref(), Some("web-fetch"));
+}
+
+#[test]
+fn only_the_session_that_was_shown_is_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let running = || list_with(tmp.path(), |_| Ok(MAIN.into())).unwrap();
+    assert_eq!(still_running(running(), 2, "s2").unwrap().name.as_deref(), Some("Busy"));
+    assert!(still_running(running(), 2, "s1").is_err());
+    assert!(still_running(running(), 7, "s2").is_err());
+}
+
+#[test]
+fn ending_a_process_waits_until_it_is_gone() {
+    let mut child = if cfg!(windows) {
+        std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn()
+    } else {
+        std::process::Command::new("sleep").arg("60").spawn()
+    }
+    .unwrap();
+    let pid = child.id();
+    let reaped = std::thread::spawn(move || child.wait().unwrap());
+    end_process(pid).unwrap();
+    assert!(!reaped.join().unwrap().success());
 }

@@ -12,6 +12,12 @@
 //! tells which account a profile's session belongs to; the main login's follow
 //! the active account.
 //!
+//! A background session also has a short `id`, which `claude stop` takes. That
+//! command is for background sessions only, so any other one is stopped by
+//! ending its process. On macOS a terminal session asked to terminate exits
+//! within a second, leaves the list and keeps its transcript (measured with
+//! 2.1.358).
+//!
 //! What a session is about comes from its transcript,
 //! `<config folder>/projects/<folder>/<sessionId>.jsonl`, one JSON entry per
 //! line (read in files of Claude Code 2.1.354 and 2.1.358). That format is
@@ -37,13 +43,15 @@ use std::{
     collections::HashSet,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Listed {
     pid: u32,
+    id: Option<String>,
     session_id: Option<String>,
     #[serde(default)]
     cwd: String,
@@ -59,6 +67,8 @@ struct Listed {
 #[serde(rename_all = "camelCase")]
 pub struct Agent {
     pub pid: u32,
+    /// What `claude stop` calls a background session.
+    pub id: Option<String>,
     pub session_id: Option<String>,
     pub name: Option<String>,
     pub folder: String,
@@ -135,6 +145,7 @@ fn parse(text: &str, profile: Option<&str>) -> Result<Vec<Agent>> {
         .into_iter()
         .map(|l| Agent {
             pid: l.pid,
+            id: l.id,
             session_id: l.session_id,
             name: l.name.filter(|n| !n.trim().is_empty()),
             folder: l.cwd,
@@ -145,6 +156,74 @@ fn parse(text: &str, profile: Option<&str>) -> Result<Vec<Agent>> {
             profile: profile.map(str::to_string),
         })
         .collect())
+}
+
+/// Stop session `session_id`, seen running as `pid`. Its conversation is kept.
+pub fn stop(core: &Core, pid: u32, session_id: &str) -> Result<()> {
+    // Look again: since the window drew it, the session may have ended and its
+    // process id gone to another program.
+    let agent = still_running(list(core)?, pid, session_id)?;
+    match agent.id.as_deref().filter(|_| agent.kind == "background") {
+        Some(id) => {
+            let claude = find_claude(&core.paths.home)
+                .ok_or_else(|| msg("Claude Code wasn't found. Install it and try again."))?;
+            let mut cmd = command_for(&claude);
+            cmd.args(["stop", id]).stdin(Stdio::null());
+            if let Some(email) = &agent.profile {
+                let dir = profiles(&core.store.root).into_iter().find(|(_, e)| e == email);
+                cmd.env("CLAUDE_CONFIG_DIR", dir.ok_or_else(ended)?.0);
+            }
+            let out = cmd.output().ctx(|| "could not ask Claude Code to stop it".into())?;
+            if !out.status.success() {
+                return Err(msg("Claude Code couldn't stop this agent."));
+            }
+        }
+        None => end_process(pid)?,
+    }
+    core.log(format!("Stopped the agent {}", agent.name.as_deref().unwrap_or("without a name")), "You");
+    Ok(())
+}
+
+pub fn still_running(agents: Vec<Agent>, pid: u32, session_id: &str) -> Result<Agent> {
+    agents
+        .into_iter()
+        .find(|a| a.pid == pid && a.session_id.as_deref() == Some(session_id))
+        .ok_or_else(ended)
+}
+
+fn ended() -> crate::Error {
+    msg("This agent has already ended.")
+}
+
+/// Ask a process to exit and wait until it has. Windows has no such request
+/// for a console program, so there it is ended outright.
+pub fn end_process(pid: u32) -> Result<()> {
+    let pid = pid.to_string();
+    let run = |program: &str, args: &[&str]| {
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.status().map(|s| s.success()).ctx(|| "could not stop the agent".into())
+    };
+    if cfg!(windows) {
+        return if run("taskkill", &["/PID", &pid, "/F"])? { Ok(()) } else { Err(msg("The agent couldn't be stopped.")) };
+    }
+    if !run("kill", &["-TERM", &pid])? {
+        return Err(msg("The agent couldn't be stopped."));
+    }
+    let asked = Instant::now();
+    while run("kill", &["-0", &pid])? {
+        if asked.elapsed() > Duration::from_secs(8) {
+            return Err(msg("The agent was asked to stop but is still running."));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]

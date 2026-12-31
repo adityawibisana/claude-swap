@@ -46,7 +46,7 @@ Click **Add account**, open the link in a private window, sign in, paste the cod
 
 ### See what your agents are doing
 
-**Agents** lists every Claude Code session running on this computer: which ones need you, which are working and which are idle. Click one to see what it is about: what you asked, its latest reply, its last step and its subagents.
+**Agents** lists every Claude Code session running on this computer: which ones need you, which are working and which are idle. Click one to see what it is about: what you asked, its latest reply, its last step and its subagents, or to stop it.
 
 ### Lives in the tray
 

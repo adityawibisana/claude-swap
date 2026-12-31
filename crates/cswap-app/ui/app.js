@@ -36,6 +36,7 @@ const demoBackend = () => {
     accounts: accounts.map((a) => ({ ...a, active: a.number === active, switchable: a.status === "ok" && a.number !== active })),
     active, liveEmail: accounts.find((a) => a.number === active).email, liveUnsaved: false, settings, log, dataDir: "~/.claude-swap-backup",
   });
+  const stopped = [];
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   return {
     invoke: async (cmd, args = {}) => {
@@ -55,13 +56,14 @@ const demoBackend = () => {
         case "signin_start": await wait(500); return "https://claude.ai/oauth/authorize?code=true&client_id=demo&state=demo";
         case "signin_code": await wait(600); return 5;
         case "add_current": return 1;
+        case "stop_agent": stopped.push(args.pid); return null;
         case "list_agents": return [
           { pid: 1, sessionId: "demo-1", name: "Fix login redirect loop", folder: "/home/me/web-shop", kind: "interactive", startedAt: now - 12 * 60e3, status: "waiting", waitingFor: "permission prompt", profile: null },
           { pid: 2, sessionId: "demo-2", name: "Upgrade test runner", folder: "/home/me/web-shop", kind: "interactive", startedAt: now - 8 * 60e3, status: "busy", waitingFor: null, profile: "personal@example.com" },
           { pid: 3, sessionId: "demo-3", name: "Add CSV export to reports", folder: "/home/me/billing-api", kind: "interactive", startedAt: now - 34 * 60e3, status: "busy", waitingFor: null, profile: null },
           { pid: 4, sessionId: "demo-4", name: "Nightly dependency check", folder: "/home/me/infra", kind: "background", startedAt: now - 65 * 60e3, status: "busy", waitingFor: null, profile: null },
           { pid: 5, sessionId: "demo-5", name: "Draft release notes", folder: "/home/me/docs-site", kind: "interactive", startedAt: now - 3.1 * H, status: "idle", waitingFor: null, profile: null },
-        ];
+        ].filter((a) => !stopped.includes(a.pid));
         case "agent_details": return args.id === "demo-5" ? null : {
           firstPrompt: "People get stuck in a loop after signing in with an expired session. Find out why and fix it.",
           lastPrompt: "Good. Add a test for the expired case too.", prompts: 3,
@@ -402,7 +404,14 @@ function agentPanel(a) {
     <div class="about-head"><div>${agentTag(a)}<h2>${esc(a.name || "Unnamed session")}</h2>${a.status === "waiting" && a.waitingFor ? `<div class="meta">Waiting for: ${esc(a.waitingFor)}</div>` : ""}</div>
       <button class="icon-btn" id="agent-close" data-act="agent-open" data-v="${esc(a.sessionId)}" aria-label="Close details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
     ${facts}${about}${subagents}
+    <div class="row"><button class="btn danger" id="agent-stop" data-act="agent-stop">Stop agent</button></div>
   </section>`;
+}
+
+function stopDialog(a) {
+  showDialog(`<div class="dlg"><h2>Stop “${esc(a.name || "Unnamed session")}”?</h2>
+    <p style="margin:0">${a.status === "idle" ? "It closes right away." : "It stops right away, in the middle of what it is doing."} The conversation is kept, so you can resume it later in Claude Code.</p>
+    <div class="end"><button class="btn" data-act="close">Cancel</button><button class="btn warn" data-act="agent-stop-go" data-n="${a.pid}" data-v="${esc(a.sessionId)}">Stop agent</button></div></div>`);
 }
 
 function agentTag(a) {
@@ -603,6 +612,15 @@ document.addEventListener("click", async (ev) => {
       break;
     }
     case "agent-open": await toggleAgent(el.dataset.v); break;
+    case "agent-stop": { const a = agents?.find((x) => x.sessionId === openAgent); if (a) stopDialog(a); break; }
+    case "agent-stop-go": {
+      const id = el.dataset.v;
+      el.disabled = true; el.innerHTML = '<span class="spin"></span> Stopping…';
+      await act(call("stop_agent", { pid: n, id }), "Agent stopped.");
+      closeDialog();
+      await loadAgents();
+      break;
+    }
     case "agent-filter": agentFilter = el.dataset.v; render(); break;
     case "browse": {
       const folder = await pickFolder();
