@@ -53,10 +53,6 @@ button { cursor: pointer; }
 .side a svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; }
 .side a:hover { background: #20242c; color: #fff; }
 .side a.on { background: var(--side-2); color: #fff; font-weight: 600; }
-.working .eyes { animation: look 3s ease-in-out infinite; }
-@keyframes look { 0%, 15%, 50%, 65%, 100% { transform: none; } 25%, 40% { transform: translateX(-1.75px); } 75%, 90% { transform: translateX(1.75px); } }
-/* Reduced motion: an occasional glance, without the sliding. */
-@media (prefers-reduced-motion: reduce) { .working .eyes { animation-duration: 6s; animation-timing-function: step-end; } }
 .badge { margin-left: auto; padding: 1px 8px; border-radius: 99px; background: var(--hot); color: #fff; font-size: 12px; font-weight: 700; }
 .badge[hidden] { display: none; }
 .grow { flex: 1; }
@@ -125,8 +121,8 @@ h2 { margin: 0 0 10px; font-size: 16px; font-weight: 600; }
 @keyframes bot-blink { 0%, 48%, 54%, 100% { transform: none; } 51% { transform: scaleY(0.15); } }
 @keyframes bot-rare-blink { 0%, 95.5%, 99%, 100% { transform: none; } 97%, 97.5% { transform: scaleY(0.2); } }
 @keyframes hand-wave { 0%, 22%, 100% { transform: none; } 3% { transform: translateY(1.5px) rotate(0); } 7% { transform: translateY(-1px) rotate(-20deg); } 11% { transform: translateY(-1px) rotate(12deg); } 15% { transform: translateY(-1px) rotate(-16deg); } 19% { transform: translateY(-0.5px) rotate(10deg); } }
-/* Reduced motion: the robots glance and blink without sliding, as in the
-   sidebar, and the hand is held up still. */
+/* Reduced motion: the robots glance and blink without sliding, and
+   the hand is held up still. */
 @media (prefers-reduced-motion: reduce) {
   .bot-busy .bot-look, .state .bot-eyes { animation-timing-function: step-end; }
   .hand { animation: none; transform: rotate(-10deg); }

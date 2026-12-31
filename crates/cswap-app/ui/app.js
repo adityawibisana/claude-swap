@@ -389,8 +389,6 @@ async function loadAgents(fresh) {
     done();
   }
   const waiting = (agents || []).filter((a) => a.status === "waiting").length;
-  // The robot in the sidebar looks around while an agent is working.
-  $('.side a[data-view="agents"]').classList.toggle("working", (agents || []).some((a) => a.status === "busy"));
   const badge = $("#agents-badge");
   badge.hidden = !waiting;
   badge.textContent = waiting;
