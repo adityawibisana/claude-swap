@@ -2,9 +2,9 @@
 //! tray icon that does the same without opening it.
 //!
 //! All account logic lives in `cswap-core`. This file wires it to Tauri:
-//! commands for the window, the tray menu, one background thread that keeps
-//! usage fresh and runs auto-switch, and one that gives the window a beat. Blocking work never runs on the UI
-//! thread.
+//! commands for the window, the tray menu, and background threads that keep
+//! usage fresh and run auto-switch, keep the tray's agents current, and give
+//! the window a beat. Blocking work never runs on the UI thread.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -280,15 +280,21 @@ fn pct(w: Option<&cswap_core::oauth::Window>) -> String {
 }
 
 /// List the agents, and rebuild the tray if what it shows of them changed.
+/// When they can't be listed, the tray keeps the last ones.
 fn look_at_agents(app: &AppHandle) -> cswap_core::Result<Vec<Agent>> {
     let state = app.state::<App>();
     let found = agents::list(&state.core);
-    let now = found.as_deref().unwrap_or_default().to_vec();
     let changed = {
         let mut known = state.agents.lock().unwrap();
-        let changed = agent_rows(&known.0) != agent_rows(&now);
-        *known = (now, Some(Instant::now()));
-        changed
+        known.1 = Some(Instant::now());
+        match &found {
+            Ok(now) => {
+                let changed = agent_rows(&known.0) != agent_rows(now);
+                known.0 = now.clone();
+                changed
+            }
+            Err(_) => false,
+        }
     };
     if changed {
         if let Ok(snap) = state.core.snapshot(false) {
