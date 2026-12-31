@@ -50,8 +50,8 @@
 //! the person types, but not for a message from another session, so `Known` is
 //! told of the messages this app sends. A turn that short which something else
 //! started goes unnoticed. A command such as `/context` makes a session `busy`
-//! too, for 0.3 to 1.1 s, and the shortest turn measured took 1.4 s. That is
-//! too close to tell them apart, so a look in that moment counts as a turn.
+//! too, for up to 1.1 s, and a turn can be over in 0.6 s. So the time doesn't
+//! tell them apart, and a look in that moment takes the command for a turn.
 //!
 //! What a session is about comes from its transcript,
 //! `<config folder>/projects/<folder>/<sessionId>.jsonl`, one JSON entry per
@@ -62,7 +62,9 @@
 //! `attachment` entry instead, with a `queued_command` that has the `origin`
 //! and the `prompt` (seen in 2.1.354 and 2.1.358). It is written once the
 //! session reads it, with the time it arrived as its `timestamp` (measured
-//! with 2.1.358). `isSidechain` marks a subagent's entries. A step is
+//! with 2.1.358). The `timestamp` of a `user` entry is when it was read, and
+//! one from another session has when it was sent in `sentAtMs` (seen in
+//! 2.1.354 and 2.1.358). `isSidechain` marks a subagent's entries. A step is
 //! described by the tool's own description or file name, never by the command,
 //! which may hold a secret. While a permission prompt for a command is open,
 //! the call that waits for it is in the transcript without a `tool_result`; a
@@ -568,9 +570,9 @@ pub struct Details {
     pub first_prompt: Option<String>,
     /// The newest prompt, or message from another session, after the first.
     pub last_prompt: Option<String>,
-    /// When the newest message from another session arrived, as the transcript
-    /// has it. It is there once the session has read the message.
-    pub last_message_at: Option<String>,
+    /// When the newest message from another session was sent, in milliseconds
+    /// since 1970. It is there once the session has read the message.
+    pub last_message_at: Option<i64>,
     pub last_reply: Option<String>,
     pub last_step: Option<String>,
     pub branch: Option<String>,
@@ -738,7 +740,8 @@ impl Details {
 
     fn prompted(&mut self, text: String, origin: &Value, entry: &Value) {
         if origin["kind"] == "peer" {
-            self.last_message_at = entry["timestamp"].as_str().map(str::to_string);
+            let arrived = || Some(chrono::DateTime::parse_from_rfc3339(entry["timestamp"].as_str()?).ok()?.timestamp_millis());
+            self.last_message_at = entry["sentAtMs"].as_i64().or_else(arrived);
         }
         if self.first_prompt.is_none() {
             self.first_prompt = Some(text);

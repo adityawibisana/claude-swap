@@ -510,17 +510,18 @@ fn a_prompt_taken_in_while_working_counts_like_any_other() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("projects").join("p");
     fs::create_dir_all(&dir).unwrap();
-    let direct = |at: &str, kind: &str, text: &str| {
-        serde_json::json!({"type": "user", "timestamp": at, "origin": {"kind": kind}, "message": {"content": text}}).to_string()
+    let time = |second: u32| format!("1970-01-01T00:00:{second:02}.000Z");
+    let direct = |second, kind: &str, text: &str| {
+        serde_json::json!({"type": "user", "timestamp": time(second), "origin": {"kind": kind}, "message": {"content": text}})
     };
-    let queued = |at: &str, kind: &str, prompt: serde_json::Value| {
-        serde_json::json!({"type": "attachment", "timestamp": at, "attachment": {"type": "queued_command", "origin": {"kind": kind}, "prompt": prompt}}).to_string()
+    let queued = |second, kind: &str, prompt: serde_json::Value| {
+        serde_json::json!({"type": "attachment", "timestamp": time(second), "attachment": {"type": "queued_command", "origin": {"kind": kind}, "prompt": prompt}})
     };
-    let step = serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "Bash", "input": {"description": "Run the tests"}}]}}).to_string();
-    let mut lines = vec![direct("1", "human", "Go on"), step];
-    let mut read = |line: Option<String>| {
-        lines.extend(line);
-        fs::write(dir.join("queue.jsonl"), lines.join("\n") + "\n").unwrap();
+    let step = serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "Bash", "input": {"description": "Run the tests"}}]}});
+    let mut lines = direct(1, "human", "Go on").to_string() + "\n" + &step.to_string() + "\n";
+    let mut read = |entry: Option<serde_json::Value>| {
+        lines.extend(entry.map(|e| e.to_string() + "\n"));
+        fs::write(dir.join("queue.jsonl"), &lines).unwrap();
         let d = details_in(&[tmp.path().to_path_buf()], "queue", None).unwrap().unwrap();
         (d.last_prompt, d.last_message_at, d.asking)
     };
@@ -528,17 +529,21 @@ fn a_prompt_taken_in_while_working_counts_like_any_other() {
     let says = |text: &str| Some(text.to_string());
     assert_eq!(read(None), (None, None, asking.clone()));
     // The step before it goes on.
-    assert_eq!(read(Some(queued("2", "human", "Use tabs".into()))), (says("Use tabs"), None, asking.clone()));
+    assert_eq!(read(Some(queued(2, "human", "Use tabs".into()))), (says("Use tabs"), None, asking.clone()));
     let blocks = serde_json::json!([{"type": "text", "text": "And the docs"}]);
-    assert_eq!(read(Some(queued("3", "human", blocks))), (says("And the docs"), None, asking.clone()));
+    assert_eq!(read(Some(queued(3, "human", blocks))), (says("And the docs"), None, asking.clone()));
     // Only a message from another session moves the time of the last one.
     let peer = "<cross-session-message from=\"uds:/s\">\nThen push\n</cross-session-message>";
-    assert_eq!(read(Some(queued("4", "peer", peer.into()))), (says("Then push"), says("4"), asking.clone()));
-    assert_eq!(read(Some(queued("5", "human", "Wait".into()))), (says("Wait"), says("4"), asking.clone()));
+    assert_eq!(read(Some(queued(4, "peer", peer.into()))), (says("Then push"), Some(4000), asking.clone()));
+    assert_eq!(read(Some(queued(5, "human", "Wait".into()))), (says("Wait"), Some(4000), asking.clone()));
     // Claude Code's own notes to the agent are not prompts.
-    assert_eq!(read(Some(queued("6", "task-notification", "A task ended".into()))), (says("Wait"), says("4"), asking.clone()));
-    let other = serde_json::json!({"type": "attachment", "timestamp": "7", "attachment": {"type": "file", "origin": {"kind": "peer"}, "prompt": "x"}}).to_string();
-    assert_eq!(read(Some(other)), (says("Wait"), says("4"), asking));
-    // The same words again, read while it was idle.
-    assert_eq!(read(Some(direct("8", "peer", peer))), (says("Then push"), says("8"), None));
+    assert_eq!(read(Some(queued(6, "task-notification", "A task ended".into()))), (says("Wait"), Some(4000), asking.clone()));
+    let other = serde_json::json!({"type": "attachment", "timestamp": time(7), "attachment": {"type": "file", "origin": {"kind": "peer"}, "prompt": "x"}});
+    assert_eq!(read(Some(other)), (says("Wait"), Some(4000), asking));
+    // The same words again, in a turn of their own.
+    assert_eq!(read(Some(direct(8, "peer", peer))), (says("Then push"), Some(8000), None));
+    // Read long after it was sent, as when a menu was open.
+    let mut late = direct(30, "peer", peer);
+    late["sentAtMs"] = 9500.into();
+    assert_eq!(read(Some(late)).1, Some(9500));
 }

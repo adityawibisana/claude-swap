@@ -358,7 +358,7 @@ let agentInfo = null; // its details; undefined while loading, null when it has 
 let agentInfoError = null;
 let agentInfoBusy = null; // the key its details are being asked for
 let subsOpen = false; // the panel's subagents are unfolded
-const drafts = {}; // key -> the text typed for it and not sent yet, and its name
+const drafts = {}; // key -> the text typed for it and not sent yet, its name, and whether sending it failed
 const sent = {}; // key -> the message it was sent and hasn't read yet, and when
 let sendingTo = null;
 
@@ -417,30 +417,40 @@ function takeAgents(seen) {
 
 /** Redraw what shows the agents, after a new list or an error. */
 function showAgents() {
-  if (openAgent && !pickedAgent()) openAgent = null; // it has ended
+  const ended = openAgent && !pickedAgent();
+  if (ended) openAgent = null;
   const waiting = (agents || []).filter((a) => a.status === "waiting").length;
   const badge = $("#agents-badge");
   badge.hidden = !waiting;
   badge.textContent = waiting;
   badge.setAttribute("aria-label", `${waiting} need you`);
-  if (view !== "agents" || document.hidden) return;
-  if (!dialog.open) render();
+  if (view !== "agents") return;
+  // The panel of one that has ended goes even while the window is hidden: what
+  // is typed in it would belong to no agent.
+  if (!dialog.open && (ended || !document.hidden)) render();
+  if (document.hidden) return;
   offerDraft();
   loadAgentInfo();
 }
 
-/** Show what was typed for an agent that has ended since, so it isn't lost. */
+/** Show what was typed for an agent that is gone since, so it isn't lost. The
+ *  text is kept until the person closes this: a request that ends meanwhile can
+ *  close it too, or put its own dialog here. */
 function offerDraft() {
   if (dialog.open || agentsError) return;
   const key = Object.keys(drafts).find((k) => k !== sendingTo && !agents.some((a) => agentKey(a) === k));
   if (!key) return;
-  const { text, name } = drafts[key];
-  delete drafts[key];
-  if (!text.trim()) return;
-  showDialog(`<div class="dlg"><h2>“${esc(name || "Unnamed session")}” has ended</h2>
-    <p style="margin:0">Your message wasn't sent. Copy it if you still need it.</p>
-    <div class="unsent" id="unsent" tabindex="0" role="region" aria-label="Your message">${esc(text)}</div>
+  const { text, name, tried } = drafts[key];
+  if (!text.trim()) { delete drafts[key]; return; }
+  showDialog(`<div class="dlg"><h2>Your message to “${esc(name || "Unnamed session")}” ${tried ? "may not have arrived" : "wasn't sent"}</h2>
+    <p style="margin:0">That session isn't in the list any more. Copy the message if you still need it.</p>
+    <div class="unsent" id="unsent" data-v="${esc(key)}" tabindex="0" role="region" aria-label="Your message">${esc(text)}</div>
     <div class="end"><button class="btn" data-act="close">Close</button><button class="btn primary" data-act="copy-unsent">Copy message</button></div></div>`);
+}
+
+/** The person is done with the text that is shown. */
+function dropDraft() {
+  if (dialog.open) delete drafts[$("#unsent")?.dataset.v];
 }
 
 /** Ask about the picked agent, apart from the list so neither waits. */
@@ -455,7 +465,7 @@ async function loadAgentInfo() {
   if (key !== openAgent) return; // another one was picked meanwhile
   agentInfo = info;
   agentInfoError = error;
-  if (sent[key] && Date.parse(info?.lastMessageAt) >= sent[key].at) delete sent[key];
+  if (sent[key] && info?.lastMessageAt >= sent[key].at) delete sent[key];
   if (view === "agents" && !dialog.open) render();
 }
 
@@ -564,7 +574,7 @@ async function sendMessage() {
   const text = (drafts[key]?.text || "").trim();
   if (!a || sendingTo) return;
   if (!text) { toast("Write a message first.", true); $("#agent-msg")?.focus(); return; }
-  const at = Date.now(); // it arrives after this, and any before it arrived sooner
+  const at = Date.now(); // this message is sent later than this, and those before it were sent sooner
   sendingTo = key;
   render();
   const exact = await act(call("send_to_agent", { pid: a.pid, id: a.sessionId, text }), (same) =>
@@ -576,6 +586,8 @@ async function sendMessage() {
     sent[key] = { text, at };
     delete drafts[key];
     if (openAgent === key && $("#agent-msg")) $("#agent-msg").value = "";
+  } else if (drafts[key]) {
+    drafts[key].tried = true;
   }
   if (view === "agents") {
     render();
@@ -682,6 +694,7 @@ function closeDialog() {
 }
 dialog.addEventListener("close", () => {
   if (signinRunning) { call("signin_cancel"); signinRunning = false; }
+  if (view === "agents") showAgents(); // it wasn't redrawn behind the dialog
 });
 
 let signinRunning = false;
@@ -762,7 +775,7 @@ document.addEventListener("click", async (ev) => {
     case "add": addTab = "signin"; signinLink = null; addDialog(); break;
     case "save-current": addTab = "current"; addDialog(); break;
     case "tab": addTab = el.dataset.v; addDialog(); break;
-    case "close": closeDialog(); break;
+    case "close": dropDraft(); closeDialog(); break;
     case "signin-start":
       signinRunning = true; addDialog();
       try { signinLink = await call("signin_start"); } catch (e) { signinRunning = false; toast(String(e), true); }
@@ -808,15 +821,16 @@ document.addEventListener("click", async (ev) => {
       if (subsOpen) $("#agent-subs").parentElement.scrollIntoView({ block: narrow() ? "start" : "nearest" });
       break;
     case "copy-unsent":
-      try { await navigator.clipboard.writeText($("#unsent").textContent); closeDialog(); toast("Message copied."); } catch { toast("Select the message and copy it.", true); }
+      try { await navigator.clipboard.writeText($("#unsent").textContent); dropDraft(); closeDialog(); toast("Message copied."); } catch { toast("Select the message and copy it.", true); }
       break;
     case "agent-send": await sendMessage(); break;
     case "agent-stop": { const a = pickedAgent(); if (a) stopDialog(a); break; }
     case "agent-stop-go": {
-      const id = el.dataset.v;
+      const id = el.dataset.v, key = `${n}-${id}`, draft = drafts[key];
+      delete drafts[key]; // it ends on purpose, so its text isn't offered
       el.disabled = true; el.innerHTML = '<span class="spin"></span> Stopping…';
       const stopped = await act(call("stop_agent", { pid: n, id }), "Agent stopped.");
-      if (stopped !== undefined) delete drafts[`${n}-${id}`];
+      if (stopped === undefined && draft) drafts[key] ??= draft;
       if (dialog.contains(el)) closeDialog(); // another dialog may be open by now
       await loadAgents(true);
       if (view === "agents" && !dialog.open && document.activeElement === document.body) $("#f-all")?.focus({ preventScroll: true });
@@ -877,6 +891,7 @@ document.addEventListener("change", async (ev) => {
 
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey) && ev.target.id === "agent-msg") { ev.preventDefault(); sendMessage(); }
+  if (ev.key === "Escape") dropDraft();
   if (ev.key === "Escape" && openMenu !== null) { openMenu = null; render(); }
   if (ev.key === "Enter" && ev.target.id === "code") document.querySelector('[data-act="signin-finish"]')?.click();
 });
@@ -885,14 +900,16 @@ window.addEventListener("hashchange", setView);
 
 backend.listen("changed", () => { if (!dialog.open && openMenu === null && !document.activeElement?.matches("input,select")) refresh(false); });
 backend.listen("notice", (e) => toast(e.payload));
-// An agent clicked in the tray; without a key, the whole list.
+// An agent clicked in the tray; without a key, the whole list. It can open
+// behind the window with unsent text, but not behind another dialog.
+const inDialog = () => dialog.open && !$("#unsent");
 backend.listen("open-agent", async ({ payload: key }) => {
-  if (dialog.open) return;
+  if (inDialog()) return;
   location.hash = "#agents";
   setView(); // the hash's own event comes later
   if (!key) return;
   if (!agents?.some((a) => agentKey(a) === key)) await loadAgents(true);
-  if (openAgent === key || dialog.open) return;
+  if (openAgent === key || inDialog()) return;
   const agent = agents?.find((a) => agentKey(a) === key);
   if (!agent) return toast(agentsError || "This agent has already ended.", !!agentsError);
   if (!agent.sessionId) return; // the list doesn't open it either
