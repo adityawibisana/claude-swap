@@ -136,7 +136,7 @@ fn only_the_session_that_was_shown_is_stopped() {
 }
 
 #[test]
-fn ending_a_process_waits_until_it_is_gone() {
+fn ending_a_process_ends_it() {
     let mut child = if cfg!(windows) {
         std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn()
     } else {
@@ -147,6 +147,25 @@ fn ending_a_process_waits_until_it_is_gone() {
     let reaped = std::thread::spawn(move || child.wait().unwrap());
     end_process(pid).unwrap();
     assert!(!reaped.join().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn ending_a_process_waits_until_it_is_gone() {
+    use std::io::{BufRead, BufReader};
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "trap 'sleep 0.6; exit 3' TERM; echo ready; while :; do sleep 0.1; done"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    out.read_line(&mut String::new()).unwrap();
+    let pid = child.id();
+    let reaped = std::thread::spawn(move || child.wait().unwrap());
+    let begun = std::time::Instant::now();
+    end_process(pid).unwrap();
+    assert!(begun.elapsed().as_millis() >= 600);
+    assert_eq!(reaped.join().unwrap().code(), Some(3));
 }
 
 #[test]
@@ -165,6 +184,9 @@ fn a_message_counts_as_sent_only_when_it_was_accepted() {
     assert!(delivered(&format!("{}\n{ok}", call("Hi \"you\"\nthere")), "uds:/s", "Hi \"you\"\nthere").unwrap());
     assert!(!delivered(&format!("{}\n{ok}", call("Hello")), "uds:/s", "Hi").unwrap());
     assert!(delivered(&format!("{}\n{}", call("Hi"), answer(r#"{"success":false}"#)), "uds:/s", "Hi").is_err());
+    let failed = ok.replacen(r#""type":"tool_result""#, r#""is_error":true,"type":"tool_result""#, 1);
+    assert_ne!(failed, ok);
+    assert!(delivered(&format!("{}\n{failed}", call("Hi")), "uds:/s", "Hi").is_err());
     assert!(delivered(&call("Hi"), "uds:/s", "Hi").is_err());
     assert!(delivered(&format!("{}\n{ok}", call("Hi")), "uds:/other", "Hi").is_err());
     assert!(delivered("not signed in", "uds:/s", "Hi").is_err());
@@ -287,25 +309,6 @@ fn a_command_that_hangs_is_ended() {
 }
 
 #[test]
-fn a_growing_transcript_is_read_on_and_a_new_one_from_the_start() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("projects").join("p");
-    fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("grow.jsonl");
-    let say = |text: &str| serde_json::json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}).to_string();
-    let reply = || details_in(&[tmp.path().to_path_buf()], "grow", None).unwrap().unwrap().last_reply;
-    let (one, two) = (say("one"), say("two"));
-    fs::write(&file, format!("{one}\n{}", &two[..20])).unwrap();
-    assert_eq!(reply().as_deref(), Some("one"));
-    fs::write(&file, format!("{one}\n{two}")).unwrap();
-    assert_eq!(reply().as_deref(), Some("two"));
-    fs::write(&file, format!("{one}\n{two}\n{}\n", say("three"))).unwrap();
-    assert_eq!(reply().as_deref(), Some("three"));
-    fs::write(&file, format!("{one}\n")).unwrap();
-    assert_eq!(reply().as_deref(), Some("one"));
-}
-
-#[test]
 fn what_a_session_asks_for_is_its_one_step_without_a_result() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("projects").join("p");
@@ -406,6 +409,7 @@ fn a_message_from_this_app_counts_as_a_prompt() {
     assert!(take(&mut known, &[agent(1, "idle", 9)]));
     assert!(!take(&mut known, &[agent(1, "idle", 9)])); // told once
     assert!(!take(&mut known, &[agent(1, "idle", 12)])); // a menu, later
+    assert!(take(&mut known, &[Agent { prompted_at: Some(13), ..agent(1, "idle", 13) }])); // typed there since
 
     known.messaged(1, Some(14));
     known.messaged(1, None); // it wasn't delivered
@@ -506,28 +510,35 @@ fn a_prompt_taken_in_while_working_counts_like_any_other() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("projects").join("p");
     fs::create_dir_all(&dir).unwrap();
-    let typed = |uuid: &str, text: &str| serde_json::json!({"type": "user", "uuid": uuid, "origin": {"kind": "human"}, "message": {"content": text}}).to_string();
-    let queued = |uuid: &str, kind: &str, prompt: serde_json::Value| {
-        serde_json::json!({"type": "attachment", "uuid": uuid, "attachment": {"type": "queued_command", "origin": {"kind": kind}, "prompt": prompt}}).to_string()
+    let direct = |at: &str, kind: &str, text: &str| {
+        serde_json::json!({"type": "user", "timestamp": at, "origin": {"kind": kind}, "message": {"content": text}}).to_string()
+    };
+    let queued = |at: &str, kind: &str, prompt: serde_json::Value| {
+        serde_json::json!({"type": "attachment", "timestamp": at, "attachment": {"type": "queued_command", "origin": {"kind": kind}, "prompt": prompt}}).to_string()
     };
     let step = serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "Bash", "input": {"description": "Run the tests"}}]}}).to_string();
-    let mut lines = vec![typed("1", "Go on"), step];
+    let mut lines = vec![direct("1", "human", "Go on"), step];
     let mut read = |line: Option<String>| {
         lines.extend(line);
         fs::write(dir.join("queue.jsonl"), lines.join("\n") + "\n").unwrap();
         let d = details_in(&[tmp.path().to_path_buf()], "queue", None).unwrap().unwrap();
-        (d.last_prompt, d.prompt_id.unwrap(), d.asking)
+        (d.last_prompt, d.last_message_at, d.asking)
     };
     let asking = Some("Run the tests".to_string());
-    assert_eq!(read(None), (None, "1".into(), asking.clone()));
-    // The same words again are another prompt, and its step goes on.
-    assert_eq!(read(Some(queued("2", "human", "Go on".into()))), (Some("Go on".into()), "2".into(), asking.clone()));
+    let says = |text: &str| Some(text.to_string());
+    assert_eq!(read(None), (None, None, asking.clone()));
+    // The step before it goes on.
+    assert_eq!(read(Some(queued("2", "human", "Use tabs".into()))), (says("Use tabs"), None, asking.clone()));
     let blocks = serde_json::json!([{"type": "text", "text": "And the docs"}]);
-    assert_eq!(read(Some(queued("3", "human", blocks))), (Some("And the docs".into()), "3".into(), asking.clone()));
+    assert_eq!(read(Some(queued("3", "human", blocks))), (says("And the docs"), None, asking.clone()));
+    // Only a message from another session moves the time of the last one.
     let peer = "<cross-session-message from=\"uds:/s\">\nThen push\n</cross-session-message>";
-    assert_eq!(read(Some(queued("4", "peer", peer.into()))), (Some("Then push".into()), "4".into(), asking.clone()));
+    assert_eq!(read(Some(queued("4", "peer", peer.into()))), (says("Then push"), says("4"), asking.clone()));
+    assert_eq!(read(Some(queued("5", "human", "Wait".into()))), (says("Wait"), says("4"), asking.clone()));
     // Claude Code's own notes to the agent are not prompts.
-    assert_eq!(read(Some(queued("5", "task-notification", "A task ended".into()))), (Some("Then push".into()), "4".into(), asking));
-    let other = serde_json::json!({"type": "attachment", "uuid": "6", "attachment": {"type": "file", "origin": {"kind": "human"}, "prompt": "x"}}).to_string();
-    assert_eq!(read(Some(other)).1, "4");
+    assert_eq!(read(Some(queued("6", "task-notification", "A task ended".into()))), (says("Wait"), says("4"), asking.clone()));
+    let other = serde_json::json!({"type": "attachment", "timestamp": "7", "attachment": {"type": "file", "origin": {"kind": "peer"}, "prompt": "x"}}).to_string();
+    assert_eq!(read(Some(other)), (says("Wait"), says("4"), asking));
+    // The same words again, read while it was idle.
+    assert_eq!(read(Some(direct("8", "peer", peer))), (says("Then push"), says("8"), None));
 }

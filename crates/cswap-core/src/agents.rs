@@ -32,13 +32,14 @@
 //! only a Claude can call: `send` runs a short `claude -p` that has that tool
 //! and no other. It runs in a folder of its own under the data directory: a
 //! folder others can write to could bring settings along, and the folder is
-//! how `list` tells the helper from the person's sessions. The address is `uds:` and the `messagingSocketPath` in the
-//! session's file above. Measured with 2.1.358 on
-//! macOS: about 4 s, and the text arrives unchanged. The receiving Claude is
-//! told that it comes from another session: it acts on it, but the message
-//! can't answer a permission prompt or run a slash command. A session with a
-//! menu open reads it once that is closed (measured with 2.1.358), and one that
-//! skips permission prompts may hold it until the person approves it there
+//! how `list` tells the helper from the person's sessions. The address is
+//! `uds:` and the `messagingSocketPath` in the session's file above. Measured
+//! with 2.1.358 on macOS: about 4 s, and the text arrives unchanged. The
+//! receiving Claude is told that it comes from another session: it acts on it,
+//! but the message can't answer a permission prompt or run a slash command. A
+//! session with a menu open reads it once that is closed (measured with
+//! 2.1.358), and one that skips permission prompts may hold it until the
+//! person approves it there
 //! (https://code.claude.com/docs/en/cross-session-messaging).
 //!
 //! A session has finished when it is idle after it worked or asked for
@@ -48,7 +49,9 @@
 //! `statusUpdatedAt` too. Measured with 2.1.358: `promptedAt` moves for what
 //! the person types, but not for a message from another session, so `Known` is
 //! told of the messages this app sends. A turn that short which something else
-//! started goes unnoticed.
+//! started goes unnoticed. A command such as `/context` makes a session `busy`
+//! too, for 0.3 to 1.1 s, and the shortest turn measured took 1.4 s. That is
+//! too close to tell them apart, so a look in that moment counts as a turn.
 //!
 //! What a session is about comes from its transcript,
 //! `<config folder>/projects/<folder>/<sessionId>.jsonl`, one JSON entry per
@@ -57,12 +60,14 @@
 //! `user` entry whose `origin.kind` is `human`, or `peer` for a message from
 //! another session. One that a working session takes in along the way is an
 //! `attachment` entry instead, with a `queued_command` that has the `origin`
-//! and the `prompt` (seen in 2.1.354 and 2.1.358). `isSidechain` marks a
-//! subagent's entries. A step is described by the tool's own
-//! description or file name, never by the command, which may hold a secret.
-//! While a permission prompt for a command is open, the call that waits for it
-//! is in the transcript without a `tool_result`; a plan's or a question's only
-//! gets there once it is answered (measured with 2.1.358).
+//! and the `prompt` (seen in 2.1.354 and 2.1.358). It is written once the
+//! session reads it, with the time it arrived as its `timestamp` (measured
+//! with 2.1.358). `isSidechain` marks a subagent's entries. A step is
+//! described by the tool's own description or file name, never by the command,
+//! which may hold a secret. While a permission prompt for a command is open,
+//! the call that waits for it is in the transcript without a `tool_result`; a
+//! plan's or a question's only gets there once it is answered (measured with
+//! 2.1.358).
 //!
 //! Subagents are in the folder `<sessionId>/subagents` beside the transcript:
 //! `agent-<id>.meta.json` with a `description`, an `agentType` and, once it is
@@ -563,8 +568,9 @@ pub struct Details {
     pub first_prompt: Option<String>,
     /// The newest prompt, or message from another session, after the first.
     pub last_prompt: Option<String>,
-    /// Tells the newest prompt from one before it with the same words.
-    pub prompt_id: Option<String>,
+    /// When the newest message from another session arrived, as the transcript
+    /// has it. It is there once the session has read the message.
+    pub last_message_at: Option<String>,
     pub last_reply: Option<String>,
     pub last_step: Option<String>,
     pub branch: Option<String>,
@@ -697,7 +703,7 @@ impl Details {
             Some("user") if entry["origin"]["kind"] == "human" || entry["origin"]["kind"] == "peer" => {
                 let Some(text) = text_of(content) else { return };
                 self.open.clear(); // a call cut off before this never got a result
-                self.prompted(text, entry);
+                self.prompted(text, &entry["origin"], entry);
             }
             Some("attachment") if entry["attachment"]["type"] == "queued_command" => {
                 let queued = &entry["attachment"];
@@ -705,7 +711,7 @@ impl Details {
                     return;
                 }
                 let Some(text) = text_of(&queued["prompt"]) else { return };
-                self.prompted(text, entry);
+                self.prompted(text, &queued["origin"], entry);
             }
             Some("assistant") => {
                 if let Some(text) = text_of(content) {
@@ -730,8 +736,10 @@ impl Details {
         }
     }
 
-    fn prompted(&mut self, text: String, entry: &Value) {
-        self.prompt_id = entry["uuid"].as_str().map(str::to_string);
+    fn prompted(&mut self, text: String, origin: &Value, entry: &Value) {
+        if origin["kind"] == "peer" {
+            self.last_message_at = entry["timestamp"].as_str().map(str::to_string);
+        }
         if self.first_prompt.is_none() {
             self.first_prompt = Some(text);
         } else {

@@ -358,8 +358,8 @@ let agentInfo = null; // its details; undefined while loading, null when it has 
 let agentInfoError = null;
 let agentInfoBusy = null; // the key its details are being asked for
 let subsOpen = false; // the panel's subagents are unfolded
-const drafts = {}; // key -> what is typed for it and not sent yet
-const sent = {}; // key -> the message it was sent and hasn't read yet
+const drafts = {}; // key -> the text typed for it and not sent yet, and its name
+const sent = {}; // key -> the message it was sent and hasn't read yet, and when
 let sendingTo = null;
 
 // One session can run in two places at once, so its id alone doesn't tell
@@ -425,11 +425,23 @@ function showAgents() {
   badge.setAttribute("aria-label", `${waiting} need you`);
   if (view !== "agents" || document.hidden) return;
   if (!dialog.open) render();
+  offerDraft();
   loadAgentInfo();
 }
 
-/** Tells an agent's newest prompt from the one before, also when both say the same. */
-const newestPrompt = (info) => info?.promptId ?? info?.lastPrompt ?? info?.firstPrompt;
+/** Show what was typed for an agent that has ended since, so it isn't lost. */
+function offerDraft() {
+  if (dialog.open || agentsError) return;
+  const key = Object.keys(drafts).find((k) => k !== sendingTo && !agents.some((a) => agentKey(a) === k));
+  if (!key) return;
+  const { text, name } = drafts[key];
+  delete drafts[key];
+  if (!text.trim()) return;
+  showDialog(`<div class="dlg"><h2>“${esc(name || "Unnamed session")}” has ended</h2>
+    <p style="margin:0">Your message wasn't sent. Copy it if you still need it.</p>
+    <div class="unsent" id="unsent" tabindex="0" role="region" aria-label="Your message">${esc(text)}</div>
+    <div class="end"><button class="btn" data-act="close">Close</button><button class="btn primary" data-act="copy-unsent">Copy message</button></div></div>`);
+}
 
 /** Ask about the picked agent, apart from the list so neither waits. */
 async function loadAgentInfo() {
@@ -443,7 +455,7 @@ async function loadAgentInfo() {
   if (key !== openAgent) return; // another one was picked meanwhile
   agentInfo = info;
   agentInfoError = error;
-  if (!error && sent[key] && newestPrompt(info) !== sent[key].before) delete sent[key];
+  if (sent[key] && Date.parse(info?.lastMessageAt) >= sent[key].at) delete sent[key];
   if (view === "agents" && !dialog.open) render();
 }
 
@@ -537,8 +549,7 @@ function askNotice(a, d) {
 
 function messageBox(a) {
   const busy = sendingTo === openAgent;
-  const account = a.profile || snap.liveEmail;
-  const quota = account ? `a little of ${account}'s quota` : "a little quota";
+  const quota = `a little of ${a.profile ? `${a.profile}'s` : "the active account's"} quota`;
   const note = `${a.status === "waiting" ? "This can't answer what it is asking" : menuOpen(a) ? "A menu is open in it, so it reads this once that is closed" : "It can't approve permissions or run slash commands"}. It arrives as a message from another Claude session and uses ${quota}.`;
   return `<div class="msg"><label for="agent-msg">Send a message</label>
     <p class="meta" id="agent-msg-note">${esc(note)}</p>
@@ -550,10 +561,10 @@ function messageBox(a) {
 async function sendMessage() {
   const a = pickedAgent();
   const key = openAgent;
-  const text = (drafts[key] || "").trim();
+  const text = (drafts[key]?.text || "").trim();
   if (!a || sendingTo) return;
   if (!text) { toast("Write a message first.", true); $("#agent-msg")?.focus(); return; }
-  const before = newestPrompt(agentInfo);
+  const at = Date.now(); // it arrives after this, and any before it arrived sooner
   sendingTo = key;
   render();
   const exact = await act(call("send_to_agent", { pid: a.pid, id: a.sessionId, text }), (same) =>
@@ -562,7 +573,7 @@ async function sendMessage() {
     : menuOpen(a) ? "Message sent. The agent reads it once its menu is closed." : "Message sent.");
   sendingTo = null;
   if (exact !== undefined) {
-    sent[key] = { text, before };
+    sent[key] = { text, at };
     delete drafts[key];
     if (openAgent === key && $("#agent-msg")) $("#agent-msg").value = "";
   }
@@ -637,7 +648,7 @@ function render() {
   }
   drawnAgents = view === "agents";
   const box = $("#agent-msg");
-  if (box && !box.value) box.value = drafts[openAgent] || "";
+  if (box && !box.value) box.value = drafts[openAgent]?.text || "";
   if (focused && document.activeElement?.id !== focused) document.getElementById(focused)?.focus({ preventScroll: true });
 }
 
@@ -790,13 +801,22 @@ document.addEventListener("click", async (ev) => {
     case "agent-open": pickAgent(el.dataset.v); break;
     case "agent-close": closeAgent(); break;
     case "agent-sound": localStorageSet("cswap.agentSound", soundOn() ? "off" : "on"); render(); if (soundOn()) chime(); break;
-    case "agent-subs": subsOpen = !subsOpen; render(); break;
+    case "agent-subs":
+      subsOpen = !subsOpen;
+      render();
+      // They open below what is on screen. In a narrow window the message box covers the end of the page.
+      if (subsOpen) $("#agent-subs").parentElement.scrollIntoView({ block: narrow() ? "start" : "nearest" });
+      break;
+    case "copy-unsent":
+      try { await navigator.clipboard.writeText($("#unsent").textContent); closeDialog(); toast("Message copied."); } catch { toast("Select the message and copy it.", true); }
+      break;
     case "agent-send": await sendMessage(); break;
     case "agent-stop": { const a = pickedAgent(); if (a) stopDialog(a); break; }
     case "agent-stop-go": {
       const id = el.dataset.v;
       el.disabled = true; el.innerHTML = '<span class="spin"></span> Stopping…';
-      await act(call("stop_agent", { pid: n, id }), "Agent stopped.");
+      const stopped = await act(call("stop_agent", { pid: n, id }), "Agent stopped.");
+      if (stopped !== undefined) delete drafts[`${n}-${id}`];
       if (dialog.contains(el)) closeDialog(); // another dialog may be open by now
       await loadAgents(true);
       if (view === "agents" && !dialog.open && document.activeElement === document.body) $("#f-all")?.focus({ preventScroll: true });
@@ -843,7 +863,7 @@ document.addEventListener("submit", async (ev) => {
 
 document.addEventListener("input", (ev) => {
   const id = ev.target.id;
-  if (id === "agent-msg") drafts[openAgent] = ev.target.value;
+  if (id === "agent-msg") drafts[openAgent] = { text: ev.target.value, name: pickedAgent()?.name };
   if (id === "th" || id === "wk") $(`#${id}-v`).textContent = ev.target.value + "%";
 });
 
