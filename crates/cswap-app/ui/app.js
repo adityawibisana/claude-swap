@@ -361,6 +361,7 @@ let subsOpen = false; // the panel's subagents are unfolded
 const drafts = {}; // key -> the text typed for it and not sent yet, its name, and whether sending it failed
 const sent = {}; // key -> the message it was sent and hasn't read yet, and when
 let sendingTo = null;
+const stopping = new Set(); // the keys of those being stopped: they end on purpose, so their text isn't offered
 
 // One session can run in two places at once, so its id alone doesn't tell
 // which: the process does.
@@ -438,7 +439,7 @@ function showAgents() {
  *  close it too, or put its own dialog here. */
 function offerDraft() {
   if (dialog.open || agentsError) return;
-  const key = Object.keys(drafts).find((k) => k !== sendingTo && !agents.some((a) => agentKey(a) === k));
+  const key = Object.keys(drafts).find((k) => k !== sendingTo && !stopping.has(k) && !agents.some((a) => agentKey(a) === k));
   if (!key) return;
   const { text, name, tried } = drafts[key];
   if (!text.trim()) { delete drafts[key]; return; }
@@ -775,7 +776,11 @@ document.addEventListener("click", async (ev) => {
     case "add": addTab = "signin"; signinLink = null; addDialog(); break;
     case "save-current": addTab = "current"; addDialog(); break;
     case "tab": addTab = el.dataset.v; addDialog(); break;
-    case "close": dropDraft(); closeDialog(); break;
+    case "close":
+      if (ev.detail > 1 && $("#unsent")) break; // a double click on the text before this one
+      dropDraft();
+      closeDialog();
+      break;
     case "signin-start":
       signinRunning = true; addDialog();
       try { signinLink = await call("signin_start"); } catch (e) { signinRunning = false; toast(String(e), true); }
@@ -821,16 +826,18 @@ document.addEventListener("click", async (ev) => {
       if (subsOpen) $("#agent-subs").parentElement.scrollIntoView({ block: narrow() ? "start" : "nearest" });
       break;
     case "copy-unsent":
+      if (ev.detail > 1) break;
       try { await navigator.clipboard.writeText($("#unsent").textContent); dropDraft(); closeDialog(); toast("Message copied."); } catch { toast("Select the message and copy it.", true); }
       break;
     case "agent-send": await sendMessage(); break;
     case "agent-stop": { const a = pickedAgent(); if (a) stopDialog(a); break; }
     case "agent-stop-go": {
-      const id = el.dataset.v, key = `${n}-${id}`, draft = drafts[key];
-      delete drafts[key]; // it ends on purpose, so its text isn't offered
+      const id = el.dataset.v, key = `${n}-${id}`;
+      stopping.add(key);
       el.disabled = true; el.innerHTML = '<span class="spin"></span> Stopping…';
       const stopped = await act(call("stop_agent", { pid: n, id }), "Agent stopped.");
-      if (stopped === undefined && draft) drafts[key] ??= draft;
+      stopping.delete(key);
+      if (stopped !== undefined) delete drafts[key];
       if (dialog.contains(el)) closeDialog(); // another dialog may be open by now
       await loadAgents(true);
       if (view === "agents" && !dialog.open && document.activeElement === document.body) $("#f-all")?.focus({ preventScroll: true });
@@ -891,7 +898,7 @@ document.addEventListener("change", async (ev) => {
 
 document.addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey) && ev.target.id === "agent-msg") { ev.preventDefault(); sendMessage(); }
-  if (ev.key === "Escape") dropDraft();
+  if (ev.key === "Escape" && !ev.repeat) dropDraft();
   if (ev.key === "Escape" && openMenu !== null) { openMenu = null; render(); }
   if (ev.key === "Enter" && ev.target.id === "code") document.querySelector('[data-act="signin-finish"]')?.click();
 });
