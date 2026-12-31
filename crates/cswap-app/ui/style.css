@@ -140,6 +140,10 @@ td.t { white-space: nowrap; color: var(--mute); }
 .about .wide { grid-column: 1 / -1; }
 .about dt { color: var(--mute); font-size: 13px; }
 .about dd { margin: 2px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fold { width: 100%; min-height: 40px; padding: 0; border: 0; background: none; display: flex; align-items: center; gap: 10px; text-align: left; }
+.fold b { font-size: 15px; }
+.fold svg { width: 20px; height: 20px; margin-left: auto; fill: none; stroke: currentColor; stroke-width: 2; }
+.fold[aria-expanded=true] svg { transform: rotate(180deg); }
 .subs li { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
 .msg { display: flex; flex-direction: column; gap: 8px; }
 .msg label { font-weight: 600; font-size: 15px; }

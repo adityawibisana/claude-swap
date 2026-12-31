@@ -349,6 +349,7 @@ let agentFilter = "all";
 let openAgent = null; // the session id of the agent in the side panel
 let agentInfo = null; // its details; undefined while loading, null when it has none
 let agentInfoError = null;
+let subsOpen = false; // the panel's subagents are unfolded
 
 /** Ask what is running, and redraw what shows it. One request at a time. */
 async function loadAgents() {
@@ -383,6 +384,7 @@ async function loadAgentInfo() {
 async function toggleAgent(id) {
   openAgent = openAgent === id ? null : id;
   agentInfo = undefined;
+  subsOpen = false;
   agentInfoError = null;
   render();
   if (openAgent) { await loadAgentInfo(); if (view === "agents") render(); }
@@ -401,8 +403,9 @@ function agentPanel(a) {
   else about = `<dl>${item("Started with", d.firstPrompt, true)}${item("Latest request", d.lastPrompt, true)}${item("Latest reply", d.lastReply, true)}${item("Last step", d.lastStep, true)}</dl>`;
   const subs = d?.subagents || [];
   const shown = subs.slice(0, 6);
+  const live = subs.filter((s) => !s.finished).length;
   const subagents = subs.length
-    ? `<div><h3>Subagents</h3><ul class="subs">${shown.map((s) => `<li><div><b>${esc(s.about)}</b>${s.kind && s.kind !== s.about ? `<div class="meta">${esc(s.kind)}</div>` : ""}</div><span class="${s.finished ? "meta" : "live"}">${s.finished ? "Finished" : "Working"}</span></li>`).join("")}</ul>${subs.length > shown.length ? `<p class="meta">and ${subs.length - shown.length} more</p>` : ""}</div>` : "";
+    ? `<div><button class="fold" id="agent-subs" data-act="agent-subs" aria-expanded="${subsOpen}"><b>Subagents</b><span class="meta">${subs.length}${live ? ` · ${live} working` : ""}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg></button>${!subsOpen ? "" : `<ul class="subs">${shown.map((s) => `<li><div><b>${esc(s.about)}</b>${s.kind && s.kind !== s.about ? `<div class="meta">${esc(s.kind)}</div>` : ""}</div><span class="${s.finished ? "meta" : "live"}">${s.finished ? "Finished" : "Working"}</span></li>`).join("")}</ul>${subs.length > shown.length ? `<p class="meta">and ${subs.length - shown.length} more</p>` : ""}`}</div>` : "";
   return `<section class="panel about" aria-label="${esc(a.name || "Unnamed session")}">
     <div class="about-head"><div>${agentTag(a)}<h2>${esc(a.name || "Unnamed session")}</h2>${a.status === "waiting" && a.waitingFor ? `<div class="meta">Waiting for: ${esc(a.waitingFor)}</div>` : ""}</div>
       <button class="icon-btn" id="agent-close" data-act="agent-open" data-v="${esc(a.sessionId)}" aria-label="Close details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
@@ -652,6 +655,7 @@ document.addEventListener("click", async (ev) => {
       break;
     }
     case "agent-open": await toggleAgent(el.dataset.v); break;
+    case "agent-subs": subsOpen = !subsOpen; render(); break;
     case "agent-send": await sendMessage(); break;
     case "agent-stop": { const a = agents?.find((x) => x.sessionId === openAgent); if (a) stopDialog(a); break; }
     case "agent-stop-go": {
