@@ -53,6 +53,10 @@ button { cursor: pointer; }
 .side a svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; }
 .side a:hover { background: #20242c; color: #fff; }
 .side a.on { background: var(--side-2); color: #fff; font-weight: 600; }
+.working .eyes { animation: look 3s ease-in-out infinite; }
+@keyframes look { 0%, 15%, 50%, 65%, 100% { transform: none; } 25%, 40% { transform: translateX(-1.75px); } 75%, 90% { transform: translateX(1.75px); } }
+/* Reduced motion: an occasional glance, without the sliding. */
+@media (prefers-reduced-motion: reduce) { .working .eyes { animation-duration: 6s; animation-timing-function: step-end; } }
 .badge { margin-left: auto; padding: 1px 8px; border-radius: 99px; background: var(--hot); color: #fff; font-size: 12px; font-weight: 700; }
 .badge[hidden] { display: none; }
 .grow { flex: 1; }
