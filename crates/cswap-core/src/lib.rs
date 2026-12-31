@@ -19,6 +19,7 @@ pub mod session;
 pub mod settings;
 pub mod signin;
 pub mod store;
+pub mod tray;
 
 pub use crate::core::{AccountView, Api, Core, HttpApi, Snapshot, Status, SwitchOutcome};
 pub use error::{Error, Result};

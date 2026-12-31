@@ -100,7 +100,7 @@ Run auto-switch in one place at a time: either the desktop app or `cswap auto`, 
 
 | Crate | What it does |
 | --- | --- |
-| `crates/cswap-core` | Accounts, locks, switching, usage, sign-in, sessions and the list of running agents, with no UI. Tested against a temporary home with a fake API (`cargo test`). |
+| `crates/cswap-core` | Accounts, locks, switching, usage, sign-in, sessions, the list of running agents and what the tray menu says, with no UI. Tested against a temporary home with a fake API (`cargo test`). |
 | `crates/cswap-app` | The Tauri app: window, tray and background auto-switch. The interface is plain HTML, CSS and JavaScript in `ui/`, with no web build step. |
 
 Ideas and bug reports are welcome in the [issues](https://github.com/adityawibisana/claude-swap/issues). To work on the code, start with [CONTRIBUTING.md](CONTRIBUTING.md).

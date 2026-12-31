@@ -70,13 +70,13 @@ const demoBackend = () => {
         case "add_current": return 1;
         case "send_to_agent": await wait(1500); return true;
         case "stop_agent": stopped.push(args.pid); return null;
-        case "list_agents": return [
+        case "list_agents": return { problem: null, agents: [
           { pid: 1, sessionId: "demo-1", name: "Fix login redirect loop", folder: "/home/me/web-shop", kind: "interactive", entrypoint: "claude-vscode", startedAt: now - 12 * 60e3, status: "waiting", statusSince: now - 2 * 60e3, waitingFor: "permission prompt", profile: null },
           { pid: 2, sessionId: "demo-2", name: "Upgrade test runner", folder: "/home/me/web-shop", kind: "interactive", entrypoint: "cli", startedAt: now - 8 * 60e3, status: "busy", statusSince: now - 60e3, waitingFor: null, profile: "personal@example.com" },
           { pid: 3, sessionId: "demo-3", name: "Add CSV export to reports", folder: "/home/me/billing-api", kind: "interactive", entrypoint: "claude-vscode", startedAt: now - 34 * 60e3, status: "busy", statusSince: now - 6 * 60e3, waitingFor: null, profile: null },
           { pid: 4, sessionId: "demo-4", name: "Nightly dependency check", folder: "/home/me/infra", kind: "background", entrypoint: "cli", startedAt: now - 65 * 60e3, status: "busy", statusSince: now - 14 * 60e3, waitingFor: null, profile: null },
           { pid: 5, sessionId: "demo-5", name: "Draft release notes", folder: "/home/me/docs-site", kind: "interactive", entrypoint: "cli", startedAt: now - 3.1 * H, status: "idle", statusSince: now - H, waitingFor: null, profile: null },
-        ].filter((a) => !stopped.includes(a.pid));
+        ].filter((a) => !stopped.includes(a.pid)) };
         case "agent_details": return { model: "claude-opus-5-6", branch: "main", subagents: [], ...demoDetails[args.id] };
         case "open_terminal":
         case "open_vscode": return accounts.find((a) => a.number === args.number).email;
@@ -349,8 +349,8 @@ function viewSessions() {
       </ul></section>`;
 }
 
-let agents = null; // the last list that arrived
-let agentsError = null; // why the newest request failed
+let agents = null; // the ones the app knows of
+let agentsError = null; // why it couldn't ask for them just now
 let agentsBusy = null; // the request that is running
 let agentFilter = "all";
 let openAgent = null; // the key of the agent in the side panel
@@ -400,8 +400,7 @@ async function loadAgents(fresh) {
   let done;
   agentsBusy = new Promise((ok) => { done = ok; });
   try {
-    agents = await call("list_agents");
-    agentsError = null;
+    takeAgents(await call("list_agents"));
   } catch (e) {
     agentsError = String(e);
   } finally {
@@ -409,6 +408,11 @@ async function loadAgents(fresh) {
     done();
   }
   showAgents();
+}
+
+function takeAgents(seen) {
+  agents = seen.agents;
+  agentsError = seen.problem;
 }
 
 /** Redraw what shows the agents, after a new list or an error. */
@@ -424,6 +428,9 @@ function showAgents() {
   loadAgentInfo();
 }
 
+/** Tells an agent's newest prompt from the one before, also when both say the same. */
+const newestPrompt = (info) => info?.promptId ?? info?.lastPrompt ?? info?.firstPrompt;
+
 /** Ask about the picked agent, apart from the list so neither waits. */
 async function loadAgentInfo() {
   const a = pickedAgent();
@@ -436,7 +443,7 @@ async function loadAgentInfo() {
   if (key !== openAgent) return; // another one was picked meanwhile
   agentInfo = info;
   agentInfoError = error;
-  if (sent[key] && (info?.lastPrompt ?? info?.firstPrompt) !== sent[key].before) delete sent[key];
+  if (!error && sent[key] && newestPrompt(info) !== sent[key].before) delete sent[key];
   if (view === "agents" && !dialog.open) render();
 }
 
@@ -462,7 +469,9 @@ function pickAgent(key) {
 }
 
 const agentStates = { waiting: ["warn", "Needs you"], busy: ["active", "Working"], idle: ["muted", "Idle"] };
-const waitingFor = (a) => (a.waitingFor === "permission prompt" ? "needs your approval" : a.waitingFor ? `waiting for: ${a.waitingFor}` : "waiting for your answer");
+const waitingFor = (a) => ({ "permission prompt": "needs your approval", "input needed": "has a question for you" }[a.waitingFor] || (a.waitingFor ? `waiting for: ${a.waitingFor}` : "waiting for your answer"));
+// One the person opened, such as /cost. It counts as idle, but reads no message until the menu is closed.
+const menuOpen = (a) => a.waitingFor === "dialog open";
 const agentPlace = (a) => (a.kind === "background" ? "In the background" : { cli: "Terminal", "claude-vscode": "VS Code" }[a.entrypoint]);
 const subagentKinds = { Explore: "Searches the code", Plan: "Plans the work", "web-fetch": "Reads web pages", "general-purpose": "General helper", fork: "Copy of this agent" };
 
@@ -521,7 +530,7 @@ function agentPanel(a) {
 function askNotice(a, d) {
   if (a.status !== "waiting") return "";
   const asks = a.waitingFor === "permission prompt";
-  const what = !asks ? `It is ${waitingFor(a)}` : d?.asking ? `It wants your permission: ${d.asking}` : "It needs your approval";
+  const what = a.waitingFor === "input needed" ? "It has a question for you" : !asks ? `It is ${waitingFor(a)}` : d?.asking ? `It wants your permission: ${d.asking}` : "It needs your approval";
   const where = { cli: "in its terminal", "claude-vscode": "in its VS Code window" }[a.kind !== "background" && a.entrypoint] || "in Claude Code";
   return `<div class="notice warn"><div><b>${esc(what)}</b><div>Answer it ${where}.</div></div></div>`;
 }
@@ -530,7 +539,7 @@ function messageBox(a) {
   const busy = sendingTo === openAgent;
   const account = a.profile || snap.liveEmail;
   const quota = account ? `a little of ${account}'s quota` : "a little quota";
-  const note = `${a.status === "waiting" ? "This can't answer what it is asking" : "It can't approve permissions or run slash commands"}. It arrives as a message from another Claude session and uses ${quota}.`;
+  const note = `${a.status === "waiting" ? "This can't answer what it is asking" : menuOpen(a) ? "A menu is open in it, so it reads this once that is closed" : "It can't approve permissions or run slash commands"}. It arrives as a message from another Claude session and uses ${quota}.`;
   return `<div class="msg"><label for="agent-msg">Send a message</label>
     <p class="meta" id="agent-msg-note">${esc(note)}</p>
     <textarea id="agent-msg" rows="2" maxlength="4000" placeholder="${a.status === "waiting" ? "What should it do after that?" : "What should it do next?"}" aria-describedby="agent-msg-note" ${busy ? "readonly" : ""}></textarea>
@@ -544,12 +553,13 @@ async function sendMessage() {
   const text = (drafts[key] || "").trim();
   if (!a || sendingTo) return;
   if (!text) { toast("Write a message first.", true); $("#agent-msg")?.focus(); return; }
-  const before = agentInfo?.lastPrompt ?? agentInfo?.firstPrompt;
+  const before = newestPrompt(agentInfo);
   sendingTo = key;
   render();
   const exact = await act(call("send_to_agent", { pid: a.pid, id: a.sessionId, text }), (same) =>
     !same ? "Message sent, but the wording may have changed on the way."
-    : a.status === "waiting" ? "Message sent. The agent reads it once you have answered it." : "Message sent.");
+    : a.status === "waiting" ? "Message sent. The agent reads it once you have answered it."
+    : menuOpen(a) ? "Message sent. The agent reads it once its menu is closed." : "Message sent.");
   sendingTo = null;
   if (exact !== undefined) {
     sent[key] = { text, before };
@@ -572,14 +582,14 @@ function stopDialog(a) {
 function viewAgents() {
   const top = `<header class="top"><div><h1>Agents</h1><p class="sub">Every Claude Code session running on this computer, and what it is doing now.</p></div>
     <div class="row"><span style="font-weight:600">Sound when done</span><button class="switch" id="agent-sound" role="switch" aria-checked="${soundOn()}" aria-label="Play a soft sound when an agent finishes" data-act="agent-sound"></button></div></header>`;
-  const problem = `<div id="agents-problem">${agentsError ? `<div class="notice warn">${esc(agentsError)}${agents ? " This is the last list that arrived." : ""}</div>` : ""}</div>`;
+  const problem = `<div id="agents-problem">${agentsError ? `<div class="notice warn">${esc(agentsError)}${agents?.length ? " This is the last list that arrived." : ""}</div>` : ""}</div>`;
   if (!agents) return top + problem + (agentsError ? "" : `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Looking for agents…</p>`);
-  if (!agents.length) return top + problem + `<section class="panel empty"><h2>No agents running</h2><p class="sub" style="margin:0 auto">Start Claude Code in a terminal or VS Code and it shows up here.</p></section>`;
+  if (!agents.length) return top + problem + (agentsError ? "" : `<section class="panel empty"><h2>No agents running</h2><p class="sub" style="margin:0 auto">Start Claude Code in a terminal or VS Code and it shows up here.</p></section>`);
   const filters = [["all", "All"], ...Object.entries(agentStates).map(([k, [, label]]) => [k, label])]
     .map(([k, label]) => `<button class="filter" id="f-${k}" data-act="agent-filter" data-v="${k}" aria-pressed="${agentFilter === k}">${label} ${k === "all" ? agents.length : agents.filter((a) => a.status === k).length}</button>`).join("");
   const rows = agents.filter((a) => agentFilter === "all" || a.status === agentFilter).map((a) => {
     const folder = a.folder.split(/[\\/]/).filter(Boolean).pop() || a.folder;
-    const notes = [folder, a.status === "waiting" && waitingFor(a), a.kind === "background" && "in the background", a.profile && `as ${a.profile}`].filter(Boolean).join(" · ");
+    const notes = [folder, a.status === "waiting" ? waitingFor(a) : menuOpen(a) && "a menu is open", a.kind === "background" && "in the background", a.profile && `as ${a.profile}`].filter(Boolean).join(" · ");
     const key = esc(agentKey(a));
     return `<li id="r-${key}"><button class="agent" id="a-${key}" aria-pressed="${agentKey(a) === openAgent}" ${a.sessionId ? `data-act="agent-open" data-v="${key}"` : "disabled"}>
       <span><b>${esc(a.name || "Unnamed session")}</b><span class="meta">${esc(notes)}</span></span><span class="agent-end">${agentTag(a)}<span class="meta">${esc(agentTime(a))}</span></span></button></li>`;
@@ -878,7 +888,7 @@ setInterval(() => { if (!document.hidden) refresh(true); }, 30000);
 if (view !== "agents") loadAgents();
 setInterval(() => { if (!document.hidden && view === "agents") loadAgents(); }, 3000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) loadAgents(); });
-backend.listen("agents", ({ payload }) => { agents = payload; agentsError = null; showAgents(); });
+backend.listen("agents", ({ payload }) => { takeAgents(payload); showAgents(); });
 backend.listen("agent-finished", () => { if (soundOn()) chime(); });
 // The tray icon can't ask the system about this itself.
 const lessMotion = matchMedia("(prefers-reduced-motion: reduce)");

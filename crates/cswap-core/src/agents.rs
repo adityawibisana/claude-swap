@@ -3,9 +3,12 @@
 //! `claude agents --json` lists them (read and measured with Claude Code
 //! 2.1.358 on macOS, about 0.06 s a call). Each entry has a `pid`, `cwd`,
 //! `kind`, `startedAt`, `sessionId` and usually a `name` and a `status`:
-//! `busy`, `idle`, or `waiting` with a `waitingFor` such as `permission
-//! prompt`. A session can be listed without a `status`, so it is optional
-//! here, and a value not named above is passed on as it is.
+//! `busy`, `idle`, or `waiting` with a `waitingFor`: `permission prompt` (also
+//! for a plan to approve), `input needed` for a question, or `dialog open` for
+//! a menu the person opened, such as `/cost` or `/model`. Such a menu asks for
+//! nothing, so a session with one counts as `idle` here. A session can be
+//! listed without a `status`, so it is optional, and a value not named above
+//! is passed on as it is.
 //!
 //! The command sees only the config folder it runs with, so it is asked once
 //! for the main login and once for each profile that `session` made. That also
@@ -14,9 +17,10 @@
 //! `Listing` names it, and `Known` keeps its last sessions for a while.
 //!
 //! Each session also keeps `<config folder>/sessions/<pid>.json`. From it come
-//! its `entrypoint` (`cli` in a terminal, `claude-vscode` in VS Code) and
-//! `statusUpdatedAt`, when its `status` last changed (seen in 2.1.354 and
-//! 2.1.358). That file is Claude Code's own, so both are optional.
+//! its `entrypoint` (`cli` in a terminal, `claude-vscode` in VS Code),
+//! `statusUpdatedAt`, when its `status` last changed, and `promptedAt`, when
+//! the person last started a turn (seen in 2.1.354 and 2.1.358). That file is
+//! Claude Code's own, so all are optional.
 //!
 //! A background session also has a short `id`, which `claude stop` takes. That
 //! command is for background sessions only, so any other one is stopped by
@@ -32,25 +36,33 @@
 //! session's file above. Measured with 2.1.358 on
 //! macOS: about 4 s, and the text arrives unchanged. The receiving Claude is
 //! told that it comes from another session: it acts on it, but the message
-//! can't answer a permission prompt or run a slash command, and a session that
+//! can't answer a permission prompt or run a slash command. A session with a
+//! menu open reads it once that is closed (measured with 2.1.358), and one that
 //! skips permission prompts may hold it until the person approves it there
 //! (https://code.claude.com/docs/en/cross-session-messaging).
 //!
-//! A session has finished when it is idle after it worked, or when it is idle
-//! as before but since a later time: a turn can start and end between two
-//! looks. Measured with 2.1.358: a new session is `idle` from its start, a
-//! turn of one second moves `statusUpdatedAt`, and a refused permission prompt
-//! goes from `waiting` straight to `idle`.
+//! A session has finished when it is idle after it worked or asked for
+//! something. A turn can also start and end between two looks: then the
+//! session went idle again after a prompt that is newer than the last time it
+//! went idle. The prompt is what tells a turn from a menu, which moves
+//! `statusUpdatedAt` too. Measured with 2.1.358: `promptedAt` moves for what
+//! the person types, but not for a message from another session, so `Known` is
+//! told of the messages this app sends. A turn that short which something else
+//! started goes unnoticed.
 //!
 //! What a session is about comes from its transcript,
 //! `<config folder>/projects/<folder>/<sessionId>.jsonl`, one JSON entry per
 //! line (read in files of Claude Code 2.1.354 and 2.1.358). That format is
-//! Claude Code's own, so every part of `Details` is optional. A prompt the
-//! person sent is a `user` entry whose `origin.kind` is `human`; `isSidechain`
-//! marks a subagent's entries. A step is described by the tool's own
+//! Claude Code's own, so every part of `Details` is optional. A prompt is a
+//! `user` entry whose `origin.kind` is `human`, or `peer` for a message from
+//! another session. One that a working session takes in along the way is an
+//! `attachment` entry instead, with a `queued_command` that has the `origin`
+//! and the `prompt` (seen in 2.1.354 and 2.1.358). `isSidechain` marks a
+//! subagent's entries. A step is described by the tool's own
 //! description or file name, never by the command, which may hold a secret.
-//! While a permission prompt is open, the call that waits for it is in the
-//! transcript without a `tool_result` (measured with 2.1.358).
+//! While a permission prompt for a command is open, the call that waits for it
+//! is in the transcript without a `tool_result`; a plan's or a question's only
+//! gets there once it is answered (measured with 2.1.358).
 //!
 //! Subagents are in the folder `<sessionId>/subagents` beside the transcript:
 //! `agent-<id>.meta.json` with a `description`, an `agentType` and, once it is
@@ -107,6 +119,9 @@ pub struct Agent {
     pub entrypoint: Option<String>,
     /// When its status last changed.
     pub status_since: Option<i64>,
+    /// When it was last given something to do.
+    #[serde(skip)]
+    pub prompted_at: Option<i64>,
     /// That profile's config folder.
     #[serde(skip)]
     pub home: Option<PathBuf>,
@@ -191,6 +206,8 @@ pub struct Known {
     newest: u64,
     /// Since when each profile couldn't be asked; `None` is the main login.
     missing: HashMap<Option<PathBuf>, Instant>,
+    /// When this app last sent each process a message.
+    messaged: HashMap<u32, i64>,
 }
 
 impl Known {
@@ -201,6 +218,15 @@ impl Known {
     pub fn begin(&mut self) -> u64 {
         self.begun += 1;
         self.begun
+    }
+
+    /// This app starts to send process `pid` a message `at` that time, in
+    /// milliseconds since 1970; `None` when it wasn't delivered.
+    pub fn messaged(&mut self, pid: u32, at: Option<i64>) {
+        match at {
+            Some(at) => self.messaged.insert(pid, at),
+            None => self.messaged.remove(&pid),
+        };
     }
 
     /// Take in what look number `look` found at `now`. Whether an agent has
@@ -227,6 +253,10 @@ impl Known {
                 agents.extend(kept);
             }
         }
+        for a in &mut agents {
+            a.prompted_at = a.prompted_at.max(self.messaged.get(&a.pid).copied());
+        }
+        self.messaged.retain(|pid, _| agents.iter().any(|a| a.pid == *pid));
         in_order(&mut agents);
         let finished = some_finished(&self.agents, &agents);
         self.agents = agents;
@@ -241,55 +271,13 @@ fn some_finished(before: &[Agent], after: &[Agent]) -> bool {
         let was = before.iter().find(|b| b.pid == a.pid && b.session_id == a.session_id);
         was.is_some_and(|b| match b.status.as_deref() {
             Some("busy" | "waiting") => true,
-            Some("idle") => matches!((b.status_since, a.status_since), (Some(old), Some(new)) if new > old),
+            Some("idle") => match (b.status_since, a.prompted_at, a.status_since) {
+                (Some(before), Some(prompted), Some(since)) => before < prompted && prompted <= since,
+                _ => false,
+            },
             _ => false,
         })
     })
-}
-
-/// A line about agents in the tray menu.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TrayRow {
-    /// `agent:` and the agent's `<pid>-<sessionId>`, the same key as `agentKey`
-    /// in the window's app.js; `agent:` alone for the whole list.
-    pub id: String,
-    pub text: String,
-    /// Whether it can be clicked. A heading can't, and neither can an agent
-    /// without a session id, as in the window.
-    pub enabled: bool,
-}
-
-/// The most agents the tray lists under one heading.
-pub const TRAY_MAX: usize = 8;
-
-/// The tray's lines for the agents that need the person and those at work.
-pub fn tray_rows(agents: &[Agent]) -> Vec<TrayRow> {
-    let mut rows = Vec::new();
-    for (status, heading) in [("waiting", "Needs you"), ("busy", "Working")] {
-        let these: Vec<_> = agents.iter().filter(|a| a.status.as_deref() == Some(status)).collect();
-        if these.is_empty() {
-            continue;
-        }
-        rows.push(TrayRow { id: format!("heading:{status}"), text: format!("{heading} ({})", these.len()), enabled: false });
-        for a in these.iter().take(TRAY_MAX) {
-            let mut name = a.name.as_deref().unwrap_or("Unnamed session").split_whitespace().collect::<Vec<_>>().join(" ");
-            if name.chars().count() > 40 {
-                name = name.chars().take(39).collect::<String>() + "…";
-            }
-            let folder = a.folder.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or_default();
-            // A single `&` would mark a shortcut key.
-            let text = format!("     {name}    {folder}").replace('&', "&&");
-            rows.push(TrayRow {
-                id: format!("agent:{}-{}", a.pid, a.session_id.as_deref().unwrap_or_default()),
-                text: text.trim_end().to_string(),
-                enabled: a.session_id.is_some(),
-            });
-        }
-        if these.len() > TRAY_MAX {
-            rows.push(TrayRow { id: "agent:".into(), text: format!("     {} more…", these.len() - TRAY_MAX), enabled: true });
-        }
-    }
-    rows
 }
 
 /// The profile folders `session::profile_dir` names `<n>-<email>`.
@@ -386,6 +374,8 @@ fn parse(text: &str, profile: Option<&str>, home: &Path) -> Result<Vec<Agent>> {
         .filter_map(|entry| serde_json::from_value::<Listed>(entry).ok())
         .map(|l| {
             let file = l.session_id.as_deref().and_then(|id| session_file(home, l.pid, id)).unwrap_or_default();
+            let status_since = file["statusUpdatedAt"].as_i64().filter(|_| file["status"].as_str() == l.status.as_deref());
+            let menu = l.status.as_deref() == Some("waiting") && l.waiting_for.as_deref() == Some("dialog open");
             Agent {
                 pid: l.pid,
                 id: l.id,
@@ -394,8 +384,9 @@ fn parse(text: &str, profile: Option<&str>, home: &Path) -> Result<Vec<Agent>> {
                 folder: l.cwd.unwrap_or_default(),
                 kind: l.kind.unwrap_or_default(),
                 started_at: l.started_at,
-                status_since: file["statusUpdatedAt"].as_i64().filter(|_| file["status"].as_str() == l.status.as_deref()),
-                status: l.status,
+                status_since,
+                prompted_at: file["promptedAt"].as_i64(),
+                status: if menu { Some("idle".into()) } else { l.status },
                 waiting_for: l.waiting_for,
                 profile: profile.map(str::to_string),
                 entrypoint: file["entrypoint"].as_str().map(str::to_string),
@@ -572,6 +563,8 @@ pub struct Details {
     pub first_prompt: Option<String>,
     /// The newest prompt, or message from another session, after the first.
     pub last_prompt: Option<String>,
+    /// Tells the newest prompt from one before it with the same words.
+    pub prompt_id: Option<String>,
     pub last_reply: Option<String>,
     pub last_step: Option<String>,
     pub branch: Option<String>,
@@ -704,11 +697,15 @@ impl Details {
             Some("user") if entry["origin"]["kind"] == "human" || entry["origin"]["kind"] == "peer" => {
                 let Some(text) = text_of(content) else { return };
                 self.open.clear(); // a call cut off before this never got a result
-                if self.first_prompt.is_none() {
-                    self.first_prompt = Some(text);
-                } else {
-                    self.last_prompt = Some(text);
+                self.prompted(text, entry);
+            }
+            Some("attachment") if entry["attachment"]["type"] == "queued_command" => {
+                let queued = &entry["attachment"];
+                if queued["origin"]["kind"] != "human" && queued["origin"]["kind"] != "peer" {
+                    return;
                 }
+                let Some(text) = text_of(&queued["prompt"]) else { return };
+                self.prompted(text, entry);
             }
             Some("assistant") => {
                 if let Some(text) = text_of(content) {
@@ -730,6 +727,15 @@ impl Details {
         }
         if let Some(branch) = entry["gitBranch"].as_str().filter(|b| !b.is_empty()) {
             self.branch = Some(branch.to_string());
+        }
+    }
+
+    fn prompted(&mut self, text: String, entry: &Value) {
+        self.prompt_id = entry["uuid"].as_str().map(str::to_string);
+        if self.first_prompt.is_none() {
+            self.first_prompt = Some(text);
+        } else {
+            self.last_prompt = Some(text);
         }
     }
 }

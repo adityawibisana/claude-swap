@@ -1,7 +1,7 @@
 //! Listing running sessions, with canned `claude agents --json` output.
 
 use cswap_core::{
-    agents::{address, background_id, delivered, details_in, end_process, list_with, message, run, still_running, tray_rows, Agent, Known, Listing, KEEP, MESSAGE_MAX, TRAY_MAX},
+    agents::{address, background_id, delivered, details_in, end_process, list_with, message, run, still_running, Agent, Known, Listing, KEEP, MESSAGE_MAX},
     error::msg,
 };
 use std::fs;
@@ -341,6 +341,7 @@ fn agent(pid: u32, status: &str, since: i64) -> Agent {
         profile: None,
         entrypoint: None,
         status_since: Some(since),
+        prompted_at: None,
         home: None,
     }
 }
@@ -361,14 +362,78 @@ fn an_agent_finishes_when_it_goes_idle() {
     };
     assert!(finishes(agent(1, "busy", 5), &[agent(1, "idle", 9)]));
     assert!(finishes(agent(1, "waiting", 5), &[agent(1, "idle", 9)]));
-    assert!(finishes(agent(1, "idle", 5), &[agent(1, "idle", 9)])); // a turn between two looks
-    assert!(!finishes(agent(1, "idle", 5), &[agent(1, "idle", 5)]));
     assert!(!finishes(agent(1, "busy", 5), &[agent(1, "waiting", 9)]));
     assert!(!finishes(agent(1, "busy", 5), &[])); // stopped
     assert!(!finishes(agent(1, "busy", 5), &[agent(2, "idle", 9)])); // another one, new
+    let cleared = Agent { session_id: Some("new".into()), ..agent(1, "idle", 9) };
+    assert!(!finishes(agent(1, "busy", 5), &[cleared])); // a new session in the same process
     let unknown = Agent { status: None, status_since: None, ..agent(1, "", 0) };
     assert!(!finishes(unknown, &[agent(1, "idle", 9)]));
-    assert!(!finishes(agent(1, "idle", 5), &[Agent { status_since: None, ..agent(1, "idle", 0) }]));
+}
+
+#[test]
+fn a_turn_between_two_looks_is_told_from_a_menu_by_its_prompt() {
+    let now = std::time::Instant::now();
+    let idle = |since, prompted| Agent { status_since: since, prompted_at: prompted, ..agent(1, "idle", 0) };
+    let finishes = |before: Agent, after: Agent| {
+        let mut known = Known::default();
+        let look = known.begin();
+        known.take(look, &found(&[before]), now);
+        let look = known.begin();
+        known.take(look, &found(&[after]), now)
+    };
+    assert!(finishes(idle(Some(5), Some(2)), idle(Some(9), Some(7))));
+    assert!(finishes(idle(Some(5), None), idle(Some(9), Some(7)))); // its first turn
+    assert!(!finishes(idle(Some(5), Some(2)), idle(Some(9), Some(2)))); // a menu
+    assert!(!finishes(idle(Some(5), None), idle(Some(9), None))); // a menu, before any turn
+    assert!(!finishes(idle(Some(5), Some(2)), idle(Some(5), Some(7)))); // the turn only starts
+    assert!(!finishes(idle(Some(9), Some(7)), idle(Some(9), Some(7)))); // nothing new
+    assert!(!finishes(idle(None, None), idle(Some(9), Some(7)))); // its file couldn't be read before
+    assert!(!finishes(idle(Some(5), Some(2)), idle(None, Some(7))));
+}
+
+#[test]
+fn a_message_from_this_app_counts_as_a_prompt() {
+    let now = std::time::Instant::now();
+    let mut known = Known::default();
+    let take = |known: &mut Known, agents: &[Agent]| {
+        let look = known.begin();
+        known.take(look, &found(agents), now)
+    };
+    take(&mut known, &[agent(1, "idle", 5)]);
+    known.messaged(1, Some(7));
+    assert!(!take(&mut known, &[agent(1, "idle", 5)])); // on its way
+    assert!(take(&mut known, &[agent(1, "idle", 9)]));
+    assert!(!take(&mut known, &[agent(1, "idle", 9)])); // told once
+    assert!(!take(&mut known, &[agent(1, "idle", 12)])); // a menu, later
+
+    known.messaged(1, Some(14));
+    known.messaged(1, None); // it wasn't delivered
+    assert!(!take(&mut known, &[agent(1, "idle", 16)]));
+
+    known.messaged(1, Some(18));
+    take(&mut known, &[]); // it ended, and its process id is used again
+    take(&mut known, &[agent(1, "idle", 17)]);
+    assert!(!take(&mut known, &[agent(1, "idle", 19)]));
+}
+
+#[test]
+fn a_menu_the_person_opened_asks_for_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("sessions")).unwrap();
+    let file = serde_json::json!({"sessionId": "s1", "status": "waiting", "statusUpdatedAt": 5, "promptedAt": 3});
+    fs::write(tmp.path().join("sessions").join("1.json"), file.to_string()).unwrap();
+    let text = r#"[
+      {"pid": 1, "sessionId": "s1", "status": "waiting", "waitingFor": "dialog open"},
+      {"pid": 2, "sessionId": "s2", "status": "busy"},
+      {"pid": 3, "sessionId": "s3", "status": "waiting", "waitingFor": "input needed"},
+      {"pid": 4, "sessionId": "s4", "status": "waiting"}
+    ]"#;
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.into())).unwrap().agents;
+    let seen: Vec<_> = agents.iter().map(|a| (a.pid, a.status.as_deref().unwrap())).collect();
+    assert_eq!(seen, [(3, "waiting"), (4, "waiting"), (2, "busy"), (1, "idle")]);
+    assert_eq!(agents[3].waiting_for.as_deref(), Some("dialog open"));
+    assert_eq!((agents[3].status_since, agents[3].prompted_at), (Some(5), Some(3)));
 }
 
 #[test]
@@ -389,9 +454,16 @@ fn a_profile_that_cannot_be_asked_keeps_its_agents_for_a_while() {
     assert_eq!(take(&missed(), second), (false, vec![7, 1]));
     // It finished while its profile couldn't be asked: still news.
     assert_eq!(take(&found(&[agent(1, "busy", 1), own("idle", 2)]), second * 2), (true, vec![1, 7]));
+    // Only its own agents are kept, and a process id that is used again is one agent.
+    let gone = Ok(Listing { agents: Vec::new(), missed: vec![home.clone()] });
+    assert_eq!(take(&gone, second * 3), (false, vec![7]));
+    let again = Ok(Listing { agents: vec![agent(7, "busy", 3)], missed: vec![home.clone()] });
+    assert_eq!(take(&again, second * 4), (false, vec![7]));
+    take(&found(&[agent(1, "busy", 1), own("idle", 2)]), second * 5);
     // The time starts again with each answer.
-    assert_eq!(take(&missed(), second + KEEP), (false, vec![1, 7]));
-    assert_eq!(take(&missed(), second + KEEP * 2), (false, vec![1]));
+    assert_eq!(take(&missed(), second * 6), (false, vec![1, 7]));
+    assert_eq!(take(&missed(), second * 5 + KEEP), (false, vec![1, 7]));
+    assert_eq!(take(&missed(), second * 6 + KEEP), (false, vec![1]));
 }
 
 #[test]
@@ -423,32 +495,39 @@ fn an_older_look_does_not_undo_a_newer_one() {
 }
 
 #[test]
-fn the_tray_lists_who_needs_the_person_and_who_works() {
-    assert_eq!(tray_rows(&[agent(1, "idle", 1), agent(2, "napping", 1)]), []);
-    let nameless = Agent { name: None, session_id: None, folder: r"C:\w\a&b\".into(), ..agent(3, "waiting", 1) };
-    let long = Agent { name: Some(format!("Fix\n{}", "é".repeat(60))), ..agent(4, "busy", 1) };
-    let rows = tray_rows(&[long, nameless]);
-    let seen: Vec<_> = rows.iter().map(|r| (r.id.as_str(), r.text.trim_start(), r.enabled)).collect();
-    let cut = format!("Fix {}…    shop", "é".repeat(35));
-    assert_eq!(
-        seen,
-        [
-            ("heading:waiting", "Needs you (1)", false),
-            ("agent:3-", "Unnamed session    a&&b", false),
-            ("heading:busy", "Working (1)", false),
-            ("agent:4-s4", cut.as_str(), true),
-        ]
-    );
-    let many: Vec<_> = (1..=TRAY_MAX as u32 + 2).map(|pid| agent(pid, "busy", 1)).collect();
-    let rows = tray_rows(&many);
-    assert_eq!(rows.len(), TRAY_MAX + 2);
-    assert_eq!((rows[0].text.as_str(), rows.last().unwrap().id.as_str()), ("Working (10)", "agent:"));
-    assert!(rows.last().unwrap().text.contains("2 more"));
-}
-
-#[test]
 fn an_agent_of_a_profile_that_was_missed_is_not_called_ended() {
     let look = |missed| Listing { agents: Vec::new(), missed };
     assert!(still_running(look(Vec::new()), 1, "s1").unwrap_err().to_string().contains("already ended"));
     assert!(!still_running(look(vec!["/p".into()]), 1, "s1").unwrap_err().to_string().contains("ended"));
+}
+
+#[test]
+fn a_prompt_taken_in_while_working_counts_like_any_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects").join("p");
+    fs::create_dir_all(&dir).unwrap();
+    let typed = |uuid: &str, text: &str| serde_json::json!({"type": "user", "uuid": uuid, "origin": {"kind": "human"}, "message": {"content": text}}).to_string();
+    let queued = |uuid: &str, kind: &str, prompt: serde_json::Value| {
+        serde_json::json!({"type": "attachment", "uuid": uuid, "attachment": {"type": "queued_command", "origin": {"kind": kind}, "prompt": prompt}}).to_string()
+    };
+    let step = serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "Bash", "input": {"description": "Run the tests"}}]}}).to_string();
+    let mut lines = vec![typed("1", "Go on"), step];
+    let mut read = |line: Option<String>| {
+        lines.extend(line);
+        fs::write(dir.join("queue.jsonl"), lines.join("\n") + "\n").unwrap();
+        let d = details_in(&[tmp.path().to_path_buf()], "queue", None).unwrap().unwrap();
+        (d.last_prompt, d.prompt_id.unwrap(), d.asking)
+    };
+    let asking = Some("Run the tests".to_string());
+    assert_eq!(read(None), (None, "1".into(), asking.clone()));
+    // The same words again are another prompt, and its step goes on.
+    assert_eq!(read(Some(queued("2", "human", "Go on".into()))), (Some("Go on".into()), "2".into(), asking.clone()));
+    let blocks = serde_json::json!([{"type": "text", "text": "And the docs"}]);
+    assert_eq!(read(Some(queued("3", "human", blocks))), (Some("And the docs".into()), "3".into(), asking.clone()));
+    let peer = "<cross-session-message from=\"uds:/s\">\nThen push\n</cross-session-message>";
+    assert_eq!(read(Some(queued("4", "peer", peer.into()))), (Some("Then push".into()), "4".into(), asking.clone()));
+    // Claude Code's own notes to the agent are not prompts.
+    assert_eq!(read(Some(queued("5", "task-notification", "A task ended".into()))), (Some("Then push".into()), "4".into(), asking));
+    let other = serde_json::json!({"type": "attachment", "uuid": "6", "attachment": {"type": "file", "origin": {"kind": "human"}, "prompt": "x"}}).to_string();
+    assert_eq!(read(Some(other)).1, "4");
 }
