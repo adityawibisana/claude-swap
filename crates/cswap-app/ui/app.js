@@ -832,12 +832,12 @@ document.addEventListener("click", async (ev) => {
     case "agent-send": await sendMessage(); break;
     case "agent-stop": { const a = pickedAgent(); if (a) stopDialog(a); break; }
     case "agent-stop-go": {
-      const id = el.dataset.v, key = `${n}-${id}`;
+      const id = el.dataset.v, key = `${n}-${id}`, draft = drafts[key];
       stopping.add(key);
       el.disabled = true; el.innerHTML = '<span class="spin"></span> Stopping…';
       const stopped = await act(call("stop_agent", { pid: n, id }), "Agent stopped.");
       stopping.delete(key);
-      if (stopped !== undefined) delete drafts[key];
+      if (stopped !== undefined && drafts[key] === draft) delete drafts[key]; // text typed since is offered
       if (dialog.contains(el)) closeDialog(); // another dialog may be open by now
       await loadAgents(true);
       if (view === "agents" && !dialog.open && document.activeElement === document.body) $("#f-all")?.focus({ preventScroll: true });
