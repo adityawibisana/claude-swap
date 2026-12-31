@@ -55,6 +55,19 @@ const demoBackend = () => {
         case "signin_start": await wait(500); return "https://claude.ai/oauth/authorize?code=true&client_id=demo&state=demo";
         case "signin_code": await wait(600); return 5;
         case "add_current": return 1;
+        case "list_agents": return [
+          { pid: 1, sessionId: "demo-1", name: "Fix login redirect loop", folder: "/home/me/web-shop", kind: "interactive", startedAt: now - 12 * 60e3, status: "waiting", waitingFor: "permission prompt", profile: null },
+          { pid: 2, sessionId: "demo-2", name: "Upgrade test runner", folder: "/home/me/web-shop", kind: "interactive", startedAt: now - 8 * 60e3, status: "busy", waitingFor: null, profile: "personal@example.com" },
+          { pid: 3, sessionId: "demo-3", name: "Add CSV export to reports", folder: "/home/me/billing-api", kind: "interactive", startedAt: now - 34 * 60e3, status: "busy", waitingFor: null, profile: null },
+          { pid: 4, sessionId: "demo-4", name: "Nightly dependency check", folder: "/home/me/infra", kind: "background", startedAt: now - 65 * 60e3, status: "busy", waitingFor: null, profile: null },
+          { pid: 5, sessionId: "demo-5", name: "Draft release notes", folder: "/home/me/docs-site", kind: "interactive", startedAt: now - 3.1 * H, status: "idle", waitingFor: null, profile: null },
+        ];
+        case "agent_details": return args.id === "demo-5" ? null : {
+          firstPrompt: "People get stuck in a loop after signing in with an expired session. Find out why and fix it.",
+          lastPrompt: "Good. Add a test for the expired case too.", prompts: 3,
+          lastReply: "The redirect kept the old session cookie, so the sign-in page sent people straight back. I now clear it first, and I'm adding a test that starts with an expired session.",
+          lastStep: "Bash: Run the sign-in tests", branch: "fix/login-loop", model: "claude-opus-5-6",
+        };
         case "open_terminal":
         case "open_vscode": return accounts.find((a) => a.number === args.number).email;
         case "pick_folder": return args.start || "~/projects/demo";
@@ -142,10 +155,11 @@ async function refresh(collect) {
 
 function setView() {
   const v = location.hash.replace("#", "");
-  view = ["accounts", "auto", "sessions"].includes(v) ? v : "accounts";
+  view = ["accounts", "auto", "agents", "sessions"].includes(v) ? v : "accounts";
   document.querySelectorAll(".side a").forEach((a) => a.classList.toggle("on", a.dataset.view === view));
   openMenu = null;
   render();
+  if (view === "agents") loadAgents();
 }
 
 // ---- views -----------------------------------------------------------------
@@ -324,6 +338,92 @@ function viewSessions() {
       </ul></section>`;
 }
 
+let agents = null;
+let agentsError = null;
+let agentsBusy = false;
+let agentFilter = "all";
+let openAgent = null; // the session id of the expanded row
+let agentInfo = null; // its details; undefined while loading, null when it has none
+let agentInfoError = null;
+
+/** Ask what is running, and redraw what shows it. One request at a time. */
+async function loadAgents() {
+  if (agentsBusy) return;
+  agentsBusy = true;
+  try {
+    agents = await call("list_agents");
+    agentsError = null;
+  } catch (e) {
+    agents = null;
+    agentsError = String(e);
+  }
+  if (openAgent && view === "agents") await loadAgentInfo();
+  agentsBusy = false;
+  const waiting = (agents || []).filter((a) => a.status === "waiting").length;
+  const badge = $("#agents-badge");
+  badge.hidden = !waiting;
+  badge.textContent = waiting;
+  badge.setAttribute("aria-label", `${waiting} need you`);
+  if (view === "agents" && !dialog.open) render();
+}
+
+async function loadAgentInfo() {
+  const id = openAgent;
+  let info = null, error = null;
+  try { info = await call("agent_details", { id }); } catch (e) { error = String(e); }
+  if (id === openAgent) { agentInfo = info; agentInfoError = error; } // else another row was opened meanwhile
+}
+
+async function toggleAgent(id) {
+  openAgent = openAgent === id ? null : id;
+  agentInfo = undefined;
+  agentInfoError = null;
+  render();
+  if (openAgent) { await loadAgentInfo(); if (view === "agents") render(); }
+}
+
+function agentDetails(a) {
+  const d = agentInfo;
+  const item = (label, text, wide) => (text ? `<div${wide ? ' class="wide"' : ""}><dt>${label}</dt><dd>${esc(text)}</dd></div>` : "");
+  const facts = item("Folder", a.folder) + item("Branch", d?.branch) + item("Model", d?.model) + item("Your messages", d?.prompts);
+  let about = "";
+  if (agentInfoError) about = `<p class="meta">${esc(agentInfoError)}</p>`;
+  else if (d === undefined) about = `<p class="meta"><span class="spin"></span></p>`;
+  else if (!d || !(d.firstPrompt || d.lastReply)) about = `<p class="meta">Nothing has been said in this session yet.</p>`;
+  else about = `<dl>${item("Started with", d.firstPrompt, true)}${item("Latest request", d.lastPrompt, true)}${item("Latest reply", d.lastReply, true)}${item("Last step", d.lastStep, true)}</dl>`;
+  return `<tr class="about"><td colspan="4">${about}<dl>${facts}</dl></td></tr>`;
+}
+
+const agentStates = { waiting: ["warn", "Needs you"], busy: ["active", "Working"], idle: ["muted", "Idle"] };
+
+function running(ms) {
+  if (ms == null) return "–";
+  const min = Math.max(0, Math.floor((Date.now() - ms) / 60e3));
+  if (min < 60) return min < 1 ? "just now" : `${min}m`;
+  const h = Math.floor(min / 60);
+  return h < 24 ? `${h}h ${min % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+function viewAgents() {
+  const top = `<header class="top"><div><h1>Agents</h1><p class="sub">Every Claude Code session running on this computer, and what it is doing now.</p></div></header>`;
+  if (agentsError) return top + `<div class="notice warn">${esc(agentsError)}</div>`;
+  if (!agents) return top + `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Looking for agents…</p>`;
+  if (!agents.length) return top + `<section class="panel empty"><h2>No agents running</h2><p class="sub" style="margin:0 auto">Start Claude Code in a terminal or VS Code and it shows up here.</p></section>`;
+  const filters = [["all", "All"], ...Object.entries(agentStates).map(([k, [, label]]) => [k, label])]
+    .map(([k, label]) => `<button class="filter" id="f-${k}" data-act="agent-filter" data-v="${k}" aria-pressed="${agentFilter === k}">${label} ${k === "all" ? agents.length : agents.filter((a) => a.status === k).length}</button>`).join("");
+  const rows = agents.filter((a) => agentFilter === "all" || a.status === agentFilter).map((a) => {
+    const [cls, label] = agentStates[a.status] || ["muted", a.status || "Running"];
+    const notes = [a.status === "waiting" && a.waitingFor, a.kind === "background" && "background", a.profile && `as ${a.profile}`].filter(Boolean).join(" · ");
+    const open = a.sessionId != null && a.sessionId === openAgent;
+    const id = esc(a.sessionId);
+    return `<tr class="agent${open ? " open" : ""}"${a.sessionId ? ` data-act="agent-open" data-v="${id}"` : ""}><td><span class="tag ${cls}">${esc(label)}</span></td>
+      <td><button class="agent-name" id="a-${id}" aria-expanded="${open}">${esc(a.name || "Unnamed session")}</button>${notes ? `<div class="meta">${esc(notes)}</div>` : ""}</td>
+      <td title="${esc(a.folder)}">${esc(a.folder.split(/[\\/]/).filter(Boolean).pop() || a.folder)}</td><td class="t">${esc(running(a.startedAt))}<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></td></tr>${open ? agentDetails(a) : ""}`;
+  }).join("");
+  return top + `<div class="row" role="group" aria-label="Filter by state">${filters}</div>
+    <section class="panel">${rows ? `<div class="scroll"><table class="agents"><thead><tr><th style="width:120px">State</th><th>Agent</th><th style="width:24%">Folder</th><th style="width:100px">Running</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="meta" style="margin:0">No agents in this state right now.</p>`}</section>`;
+}
+
 /** Ask for a folder, starting at the last one used. Null when cancelled. */
 async function pickFolder() {
   try {
@@ -341,14 +441,21 @@ const opened = { open_terminal: (e) => `Opened Claude Code as ${e}.`, open_vscod
 function localStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
+let drawnAgents = null;
+
 function render() {
   $("#side-status").innerHTML = sideStatus();
   if (!snap) {
     $("#main").innerHTML = `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Loading your accounts…</p>`;
     return;
   }
+  const html = view === "auto" ? viewAuto() : view === "agents" ? viewAgents() : view === "sessions" ? viewSessions() : viewAccounts();
+  // The agents list redraws often: leave it alone when nothing changed, so
+  // selected text stays selected.
+  if (view === "agents" && html === drawnAgents) return;
+  drawnAgents = view === "agents" ? html : null;
   const focused = document.activeElement?.id;
-  $("#main").innerHTML = view === "auto" ? viewAuto() : view === "sessions" ? viewSessions() : viewAccounts();
+  $("#main").innerHTML = html;
   if (focused && document.getElementById(focused)) document.getElementById(focused).focus();
 }
 
@@ -480,6 +587,8 @@ document.addEventListener("click", async (ev) => {
       await act(call(cmd, { number: n, folder }), opened[cmd]);
       break;
     }
+    case "agent-open": if (!String(getSelection())) await toggleAgent(el.dataset.v); break;
+    case "agent-filter": agentFilter = el.dataset.v; render(); break;
     case "browse": {
       const folder = await pickFolder();
       if (folder) $("#s-dir").value = folder;
@@ -538,4 +647,8 @@ backend.listen("notice", (e) => toast(e.payload));
 setView();
 refresh(true);
 setInterval(() => { if (!document.hidden) refresh(true); }, 30000);
+// Often while the list is on screen, now and then for the count in the sidebar.
+let agentTick = 0;
+if (view !== "agents") loadAgents();
+setInterval(() => { if (!document.hidden && (view === "agents" || ++agentTick % 5 === 0)) loadAgents(); }, 3000);
 }

@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use cswap_core::{
+    agents::{self, Agent, Details},
     autoswitch::{self, Event as AutoEvent},
     session,
     settings::Settings,
@@ -113,6 +114,18 @@ async fn set_settings(app: AppHandle, state: State<'_, App>, settings: Settings)
     let saved = blocking(move || core.set_settings(settings)).await?;
     after_change(&app);
     Ok(saved)
+}
+
+#[tauri::command]
+async fn list_agents(state: State<'_, App>) -> Cmd<Vec<Agent>> {
+    let core = state.core.clone();
+    blocking(move || agents::list(&core)).await
+}
+
+#[tauri::command]
+async fn agent_details(state: State<'_, App>, id: String) -> Cmd<Option<Details>> {
+    let core = state.core.clone();
+    blocking(move || agents::details(&core, &id)).await
 }
 
 #[tauri::command]
@@ -404,6 +417,8 @@ fn main() {
             set_alias,
             set_disabled,
             set_settings,
+            list_agents,
+            agent_details,
             open_terminal,
             open_vscode,
             pick_folder,

@@ -1,0 +1,104 @@
+//! Listing running sessions, with canned `claude agents --json` output.
+
+use cswap_core::{
+    agents::{details_in, list_with},
+    error::msg,
+};
+use std::fs;
+
+const MAIN: &str = r#"[
+  {"pid": 1, "cwd": "/w/a", "kind": "interactive", "startedAt": 100, "sessionId": "s1", "name": "Old idle", "status": "idle"},
+  {"pid": 2, "cwd": "/w/b", "kind": "interactive", "startedAt": 200, "sessionId": "s2", "name": "Busy", "status": "busy"},
+  {"pid": 3, "cwd": "/w/c", "kind": "interactive", "startedAt": 50, "sessionId": "s3", "name": "Asks", "status": "waiting", "waitingFor": "permission prompt"}
+]"#;
+
+#[test]
+fn waiting_comes_first_and_idle_last() {
+    let tmp = tempfile::tempdir().unwrap();
+    let agents = list_with(tmp.path(), |_| Ok(MAIN.into())).unwrap();
+    assert_eq!(agents.iter().map(|a| a.pid).collect::<Vec<_>>(), [3, 2, 1]);
+    assert_eq!(agents[0].waiting_for.as_deref(), Some("permission prompt"));
+    assert_eq!(agents[0].folder, "/w/c");
+    assert!(agents.iter().all(|a| a.profile.is_none()));
+}
+
+#[test]
+fn a_profiles_sessions_carry_its_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sessions = tmp.path().join("desktop-sessions");
+    fs::create_dir_all(sessions.join("2-some-one@example.com")).unwrap();
+    fs::create_dir_all(sessions.join("not a profile")).unwrap();
+    let agents = list_with(tmp.path(), |profile| {
+        Ok(match profile {
+            None => MAIN.into(),
+            Some(dir) => {
+                assert!(dir.ends_with("2-some-one@example.com"));
+                r#"[{"pid": 9, "cwd": "/w/d", "kind": "interactive", "startedAt": 300, "status": "busy"}]"#.into()
+            }
+        })
+    })
+    .unwrap();
+    assert_eq!(agents.len(), 4);
+    let own = agents.iter().find(|a| a.pid == 9).unwrap();
+    assert_eq!(own.profile.as_deref(), Some("some-one@example.com"));
+}
+
+#[test]
+fn missing_and_unknown_fields_are_kept_as_they_are() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = r#"[{"pid": 1, "kind": "background", "status": "napping", "extra": {"x": 1}}, {"pid": 2, "name": " "}]"#;
+    let agents = list_with(tmp.path(), |_| Ok(text.into())).unwrap();
+    assert_eq!(agents[0].status.as_deref(), Some("napping"));
+    assert_eq!(agents[0].kind, "background");
+    assert_eq!((agents[1].status.as_deref(), agents[1].name.as_deref()), (None, None));
+}
+
+#[test]
+fn output_that_is_no_list_is_an_error_and_none_running_is_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(list_with(tmp.path(), |_| Ok("Usage: claude [options]".into())).is_err());
+    assert!(list_with(tmp.path(), |_| Err(msg("no"))).is_err());
+    assert_eq!(list_with(tmp.path(), |_| Ok("[]\n".into())).unwrap(), []);
+}
+
+#[test]
+fn details_tell_what_a_session_is_about() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects").join("-w-a");
+    fs::create_dir_all(&dir).unwrap();
+    let long = "é".repeat(700);
+    let lines = [
+        r#"{"type":"user","origin":{"kind":"human"},"gitBranch":"main","message":{"content":[{"type":"text","text":"<ide_opened_file>x</ide_opened_file>"},{"type":"text","text":"Fix <pasted_content id=\"1\">the login</pasted_content id=\"1\">"}]}}"#.to_string(),
+        r#"{"type":"assistant","gitBranch":"fix","message":{"model":"claude-x","content":[{"type":"text","text":"Looking."},{"type":"tool_use","name":"Bash","input":{"command":"curl -H secret","description":"Fetch the page"}}]}}"#.into(),
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#.into(),
+        r#"{"type":"user","origin":{"kind":"task-notification"},"message":{"content":"not the person"}}"#.into(),
+        r#"{"type":"assistant","isSidechain":true,"message":{"model":"helper","content":[{"type":"text","text":"subagent"}]}}"#.into(),
+        r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/w/a/login.rs"}}]}}"#.into(),
+        format!(r#"{{"type":"user","origin":{{"kind":"human"}},"message":{{"content":"{long}"}}}}"#),
+        r#"{"type":"assistant","mess"#.into(),
+    ];
+    fs::write(dir.join("s-1.jsonl"), lines.join("\n")).unwrap();
+    let homes = [tmp.path().join("missing"), tmp.path().to_path_buf()];
+
+    let d = details_in(&homes, "s-1").unwrap().unwrap();
+    assert_eq!(d.first_prompt.as_deref(), Some("Fix the login"));
+    assert_eq!(d.last_prompt.unwrap().chars().count(), 601);
+    assert_eq!(d.prompts, 2);
+    assert_eq!(d.last_reply.as_deref(), Some("Looking."));
+    assert_eq!(d.last_step.as_deref(), Some("Edit: login.rs"));
+    assert_eq!((d.branch.as_deref(), d.model.as_deref()), (Some("fix"), Some("claude-x")));
+
+    assert_eq!(details_in(&homes, "s-2").unwrap(), None);
+    assert!(details_in(&homes, "../s-1").is_err());
+}
+
+#[test]
+fn a_step_never_shows_the_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("projects").join("p");
+    fs::create_dir_all(&dir).unwrap();
+    let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"curl -H secret"}}]}}"#;
+    fs::write(dir.join("s.jsonl"), line).unwrap();
+    let d = details_in(&[tmp.path().to_path_buf()], "s").unwrap().unwrap();
+    assert_eq!(d.last_step.as_deref(), Some("Bash"));
+}

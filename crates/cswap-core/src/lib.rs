@@ -3,6 +3,7 @@
 //! items and locks as the Python tool and Claude Code, so all three can run
 //! on one machine without damaging anyone's stored logins.
 
+pub mod agents;
 pub mod autoswitch;
 pub mod core;
 pub mod cred;
