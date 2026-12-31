@@ -10,8 +10,8 @@
 //! The command sees only the config folder it runs with, so it is asked once
 //! for the main login and once for each profile that `session` made. That also
 //! tells which account a profile's session belongs to; the main login's follow
-//! the active account. A profile that can't be asked is left out, so it never
-//! hides the others.
+//! the active account. A profile that can't be asked never hides the others:
+//! `Listing` names it, and `Known` keeps its last sessions for a while.
 //!
 //! Each session also keeps `<config folder>/sessions/<pid>.json`. From it come
 //! its `entrypoint` (`cli` in a terminal, `claude-vscode` in VS Code) and
@@ -35,6 +35,12 @@
 //! can't answer a permission prompt or run a slash command, and a session that
 //! skips permission prompts may hold it until the person approves it there
 //! (https://code.claude.com/docs/en/cross-session-messaging).
+//!
+//! A session has finished when it is idle after it worked, or when it is idle
+//! as before but since a later time: a turn can start and end between two
+//! looks. Measured with 2.1.358: a new session is `idle` from its start, a
+//! turn of one second moves `statusUpdatedAt`, and a refused permission prompt
+//! goes from `waiting` straight to `idle`.
 //!
 //! What a session is about comes from its transcript,
 //! `<config folder>/projects/<folder>/<sessionId>.jsonl`, one JSON entry per
@@ -60,7 +66,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -106,8 +112,17 @@ pub struct Agent {
     pub home: Option<PathBuf>,
 }
 
-/// Every running session, those that wait for the person first.
-pub fn list(core: &Core) -> Result<Vec<Agent>> {
+/// The sessions one look found.
+#[derive(Debug)]
+pub struct Listing {
+    /// Those that wait for the person first.
+    pub agents: Vec<Agent>,
+    /// The profile folders that couldn't be asked.
+    pub missed: Vec<PathBuf>,
+}
+
+/// Every running session.
+pub fn list(core: &Core) -> Result<Listing> {
     let claude = claude(core)?;
     list_with(&core.store.root, &core.paths.config_home(), |profile| ask(&claude, profile))
 }
@@ -128,7 +143,7 @@ pub fn list_with(
     root: &Path,
     main: &Path,
     ask: impl Fn(Option<&Path>) -> Result<String> + Sync,
-) -> Result<Vec<Agent>> {
+) -> Result<Listing> {
     let profiles = profiles(root);
     let ask = &ask;
     // All at once, so a slow profile doesn't add to the others' time.
@@ -137,9 +152,11 @@ pub fn list_with(
         (ask(None), others.into_iter().map(|t| t.join()).collect::<Vec<_>>())
     });
     let mut agents = parse(&first?, None, main)?;
+    let mut missed = Vec::new();
     for ((dir, email), answer) in profiles.iter().zip(others) {
-        if let Ok(Ok(text)) = answer {
-            agents.extend(parse(&text, Some(email), dir).unwrap_or_default());
+        match answer.ok().and_then(|a| a.ok()).and_then(|text| parse(&text, Some(email), dir).ok()) {
+            Some(own) => agents.extend(own),
+            None => missed.push(dir.clone()),
         }
     }
     let helpers = std::fs::canonicalize(helper_dir(root)).ok();
@@ -148,13 +165,131 @@ pub fn list_with(
         let helper = helpers.is_some() && std::fs::canonicalize(&a.folder).ok() == helpers;
         !helper && seen.insert(a.pid)
     });
+    in_order(&mut agents);
+    Ok(Listing { agents, missed })
+}
+
+fn in_order(agents: &mut [Agent]) {
     let rank = |a: &Agent| match a.status.as_deref() {
         Some("waiting") => 0,
         Some("idle") => 2,
         _ => 1,
     };
     agents.sort_by_key(|a| (rank(a), std::cmp::Reverse(a.started_at), a.pid));
-    Ok(agents)
+}
+
+/// How long sessions stay known when Claude Code can't be asked about them.
+pub const KEEP: Duration = Duration::from_secs(60);
+
+/// What the looks so far say is running. Looks can overlap: each takes a
+/// number from `begin` before it asks, and hands its result to `take`.
+#[derive(Default)]
+pub struct Known {
+    agents: Vec<Agent>,
+    begun: u64,
+    /// The look `agents` comes from.
+    newest: u64,
+    /// Since when each profile couldn't be asked; `None` is the main login.
+    missing: HashMap<Option<PathBuf>, Instant>,
+}
+
+impl Known {
+    pub fn agents(&self) -> &[Agent] {
+        &self.agents
+    }
+
+    pub fn begin(&mut self) -> u64 {
+        self.begun += 1;
+        self.begun
+    }
+
+    /// Take in what look number `look` found at `now`. Whether an agent has
+    /// finished since the look before. A look that began before the newest one
+    /// changes nothing.
+    pub fn take(&mut self, look: u64, found: &Result<Listing>, now: Instant) -> bool {
+        if look < self.newest {
+            return false;
+        }
+        let Ok(found) = found else {
+            if now.duration_since(*self.missing.entry(None).or_insert(now)) >= KEEP {
+                self.agents.clear();
+            }
+            return false;
+        };
+        self.newest = look;
+        self.missing.retain(|home, _| home.as_ref().is_some_and(|dir| found.missed.contains(dir)));
+        let mut agents = found.agents.clone();
+        for dir in &found.missed {
+            let since = *self.missing.entry(Some(dir.clone())).or_insert(now);
+            if now.duration_since(since) < KEEP {
+                let kept = self.agents.iter().filter(|a| a.home.as_ref() == Some(dir));
+                let kept: Vec<_> = kept.filter(|a| !found.agents.iter().any(|b| b.pid == a.pid)).cloned().collect();
+                agents.extend(kept);
+            }
+        }
+        in_order(&mut agents);
+        let finished = some_finished(&self.agents, &agents);
+        self.agents = agents;
+        finished
+    }
+}
+
+/// Whether an agent in `before` has finished in `after`. One that is gone was
+/// closed or stopped, which is no news.
+fn some_finished(before: &[Agent], after: &[Agent]) -> bool {
+    after.iter().filter(|a| a.status.as_deref() == Some("idle")).any(|a| {
+        let was = before.iter().find(|b| b.pid == a.pid && b.session_id == a.session_id);
+        was.is_some_and(|b| match b.status.as_deref() {
+            Some("busy" | "waiting") => true,
+            Some("idle") => matches!((b.status_since, a.status_since), (Some(old), Some(new)) if new > old),
+            _ => false,
+        })
+    })
+}
+
+/// A line about agents in the tray menu.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrayRow {
+    /// `agent:` and the agent's `<pid>-<sessionId>`, the same key as `agentKey`
+    /// in the window's app.js; `agent:` alone for the whole list.
+    pub id: String,
+    pub text: String,
+    /// Whether it can be clicked. A heading can't, and neither can an agent
+    /// without a session id, as in the window.
+    pub enabled: bool,
+}
+
+/// The most agents the tray lists under one heading.
+pub const TRAY_MAX: usize = 8;
+
+/// The tray's lines for the agents that need the person and those at work.
+pub fn tray_rows(agents: &[Agent]) -> Vec<TrayRow> {
+    let mut rows = Vec::new();
+    for (status, heading) in [("waiting", "Needs you"), ("busy", "Working")] {
+        let these: Vec<_> = agents.iter().filter(|a| a.status.as_deref() == Some(status)).collect();
+        if these.is_empty() {
+            continue;
+        }
+        rows.push(TrayRow { id: format!("heading:{status}"), text: format!("{heading} ({})", these.len()), enabled: false });
+        for a in these.iter().take(TRAY_MAX) {
+            let mut name = a.name.as_deref().unwrap_or("Unnamed session").split_whitespace().collect::<Vec<_>>().join(" ");
+            if name.chars().count() > 40 {
+                name = name.chars().take(39).collect::<String>() + "…";
+            }
+            let folder = a.folder.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or_default();
+            // A single `&` would mark a shortcut key.
+            let text = format!("     {name}    {folder}").replace('&', "&&");
+            rows.push(TrayRow {
+                id: format!("agent:{}-{}", a.pid, a.session_id.as_deref().unwrap_or_default()),
+                text: text.trim_end().to_string(),
+                enabled: a.session_id.is_some(),
+            });
+        }
+        if these.len() > TRAY_MAX {
+            rows.push(TrayRow { id: "agent:".into(), text: format!("     {} more…", these.len() - TRAY_MAX), enabled: true });
+        }
+    }
+    rows
 }
 
 /// The profile folders `session::profile_dir` names `<n>-<email>`.
@@ -385,15 +520,15 @@ pub fn delivered(output: &str, to: &str, text: &str) -> Result<bool> {
     }
 }
 
-pub fn still_running(agents: Vec<Agent>, pid: u32, session_id: &str) -> Result<Agent> {
-    agents
-        .into_iter()
-        .find(|a| a.pid == pid && a.session_id.as_deref() == Some(session_id))
-        .ok_or_else(ended)
-}
-
-fn ended() -> crate::Error {
-    msg("This agent has already ended.")
+pub fn still_running(found: Listing, pid: u32, session_id: &str) -> Result<Agent> {
+    let agent = found.agents.into_iter().find(|a| a.pid == pid && a.session_id.as_deref() == Some(session_id));
+    agent.ok_or_else(|| {
+        msg(if found.missed.is_empty() {
+            "This agent has already ended."
+        } else {
+            "This agent couldn't be found, but not every account's agents could be listed. Try again."
+        })
+    })
 }
 
 /// Run a system command without showing anything. Whether it succeeded.

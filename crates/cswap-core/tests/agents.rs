@@ -1,7 +1,7 @@
 //! Listing running sessions, with canned `claude agents --json` output.
 
 use cswap_core::{
-    agents::{address, background_id, delivered, details_in, end_process, list_with, message, run, still_running, MESSAGE_MAX},
+    agents::{address, background_id, delivered, details_in, end_process, list_with, message, run, still_running, tray_rows, Agent, Known, Listing, KEEP, MESSAGE_MAX, TRAY_MAX},
     error::msg,
 };
 use std::fs;
@@ -15,7 +15,7 @@ const MAIN: &str = r#"[
 #[test]
 fn waiting_comes_first_and_idle_last() {
     let tmp = tempfile::tempdir().unwrap();
-    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(MAIN.into())).unwrap();
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(MAIN.into())).unwrap().agents;
     assert_eq!(agents.iter().map(|a| a.pid).collect::<Vec<_>>(), [3, 2, 1]);
     assert_eq!(agents[0].waiting_for.as_deref(), Some("permission prompt"));
     assert_eq!(agents[0].folder, "/w/c");
@@ -37,7 +37,8 @@ fn a_profiles_sessions_carry_its_account() {
             }
         })
     })
-    .unwrap();
+    .unwrap()
+    .agents;
     assert_eq!(agents.len(), 4);
     let own = agents.iter().find(|a| a.pid == 9).unwrap();
     assert_eq!(own.profile.as_deref(), Some("some-one@example.com"));
@@ -47,7 +48,7 @@ fn a_profiles_sessions_carry_its_account() {
 fn missing_and_unknown_fields_are_kept_as_they_are() {
     let tmp = tempfile::tempdir().unwrap();
     let text = r#"[{"pid": 1, "kind": "background", "status": "napping", "extra": {"x": 1}}, {"pid": 2, "name": " "}]"#;
-    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.into())).unwrap();
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.into())).unwrap().agents;
     assert_eq!(agents[0].status.as_deref(), Some("napping"));
     assert_eq!(agents[0].kind, "background");
     assert_eq!((agents[1].status.as_deref(), agents[1].name.as_deref()), (None, None));
@@ -58,7 +59,7 @@ fn output_that_is_no_list_is_an_error_and_none_running_is_not() {
     let tmp = tempfile::tempdir().unwrap();
     assert!(list_with(tmp.path(), tmp.path(), |_| Ok("Usage: claude [options]".into())).is_err());
     assert!(list_with(tmp.path(), tmp.path(), |_| Err(msg("no"))).is_err());
-    assert_eq!(list_with(tmp.path(), tmp.path(), |_| Ok("[]\n".into())).unwrap(), []);
+    assert_eq!(list_with(tmp.path(), tmp.path(), |_| Ok("[]\n".into())).unwrap().agents, []);
 }
 
 #[test]
@@ -197,7 +198,8 @@ fn a_profile_that_fails_or_an_odd_entry_hides_nothing_else() {
         Some(dir) if dir.ends_with("2-b@example.com") => Ok("Usage: claude".into()),
         Some(_) => Ok(r#"[{"pid": 3}, {"pid": 1}]"#.into()),
     })
-    .unwrap();
+    .unwrap()
+    .agents;
     assert_eq!(agents.iter().map(|a| (a.pid, a.profile.as_deref())).collect::<Vec<_>>(), [(1, None), (3, Some("c@example.com"))]);
 }
 
@@ -216,7 +218,8 @@ fn two_profiles_of_one_email_keep_their_own_folder() {
         }
         .into())
     })
-    .unwrap();
+    .unwrap()
+    .agents;
     for a in agents {
         assert_eq!(a.home, Some(sessions.join(format!("{}-a@example.com", a.pid))));
     }
@@ -228,7 +231,7 @@ fn the_helper_that_sends_messages_is_not_listed() {
     let helper = tmp.path().join("agent-messages");
     fs::create_dir_all(&helper).unwrap();
     let text = serde_json::json!([{"pid": 1, "cwd": helper}, {"pid": 2, "cwd": tmp.path()}]).to_string();
-    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.clone())).unwrap();
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.clone())).unwrap().agents;
     assert_eq!(agents.iter().map(|a| a.pid).collect::<Vec<_>>(), [2]);
 }
 
@@ -240,7 +243,7 @@ fn a_sessions_own_file_adds_where_it_runs_and_its_address() {
     write(1, serde_json::json!({"sessionId": "s1", "entrypoint": "claude-vscode", "status": "idle", "statusUpdatedAt": 5, "messagingSocketPath": "/s/1.sock"}));
     write(2, serde_json::json!({"sessionId": "someone else", "entrypoint": "cli", "messagingSocketPath": "/s/2.sock"}));
     write(3, serde_json::json!({"sessionId": "s3", "status": "busy", "statusUpdatedAt": 5, "messagingSocketPath": ""}));
-    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(MAIN.replace("waiting", "idle"))).unwrap();
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(MAIN.replace("waiting", "idle"))).unwrap().agents;
     let of = |pid| agents.iter().find(|a| a.pid == pid).unwrap();
     assert_eq!((of(1).entrypoint.as_deref(), of(1).status_since), (Some("claude-vscode"), Some(5)));
     assert_eq!((of(2).entrypoint.as_deref(), of(2).status_since), (None, None));
@@ -255,7 +258,7 @@ fn a_sessions_own_file_adds_where_it_runs_and_its_address() {
 fn claude_stop_is_only_for_background_sessions() {
     let tmp = tempfile::tempdir().unwrap();
     let text = r#"[{"pid": 1, "id": "ab", "kind": "background"}, {"pid": 2, "id": "cd", "kind": "interactive"}, {"pid": 3, "kind": "background"}]"#;
-    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.into())).unwrap();
+    let agents = list_with(tmp.path(), tmp.path(), |_| Ok(text.into())).unwrap().agents;
     assert_eq!(agents.iter().map(background_id).collect::<Vec<_>>(), [Some("ab"), None, None]);
 }
 
@@ -322,4 +325,130 @@ fn what_a_session_asks_for_is_its_one_step_without_a_result() {
     assert_eq!(asking("none", &[a.clone(), result("a")]), None);
     assert_eq!(asking("cut", &[a, prompt, b]).as_deref(), Some("Push"));
     assert_eq!(asking("sub", &[call("c", "Agent", "Look around")]), None);
+}
+
+fn agent(pid: u32, status: &str, since: i64) -> Agent {
+    Agent {
+        pid,
+        id: None,
+        session_id: Some(format!("s{pid}")),
+        name: Some(format!("Agent {pid}")),
+        folder: "/w/shop".into(),
+        kind: "interactive".into(),
+        started_at: Some(1),
+        status: Some(status.into()),
+        waiting_for: None,
+        profile: None,
+        entrypoint: None,
+        status_since: Some(since),
+        home: None,
+    }
+}
+
+fn found(agents: &[Agent]) -> cswap_core::Result<Listing> {
+    Ok(Listing { agents: agents.to_vec(), missed: Vec::new() })
+}
+
+#[test]
+fn an_agent_finishes_when_it_goes_idle() {
+    let now = std::time::Instant::now();
+    let finishes = |before: Agent, after: &[Agent]| {
+        let mut known = Known::default();
+        let look = known.begin();
+        assert!(!known.take(look, &found(&[before]), now)); // the first look is no news
+        let look = known.begin();
+        known.take(look, &found(after), now)
+    };
+    assert!(finishes(agent(1, "busy", 5), &[agent(1, "idle", 9)]));
+    assert!(finishes(agent(1, "waiting", 5), &[agent(1, "idle", 9)]));
+    assert!(finishes(agent(1, "idle", 5), &[agent(1, "idle", 9)])); // a turn between two looks
+    assert!(!finishes(agent(1, "idle", 5), &[agent(1, "idle", 5)]));
+    assert!(!finishes(agent(1, "busy", 5), &[agent(1, "waiting", 9)]));
+    assert!(!finishes(agent(1, "busy", 5), &[])); // stopped
+    assert!(!finishes(agent(1, "busy", 5), &[agent(2, "idle", 9)])); // another one, new
+    let unknown = Agent { status: None, status_since: None, ..agent(1, "", 0) };
+    assert!(!finishes(unknown, &[agent(1, "idle", 9)]));
+    assert!(!finishes(agent(1, "idle", 5), &[Agent { status_since: None, ..agent(1, "idle", 0) }]));
+}
+
+#[test]
+fn a_profile_that_cannot_be_asked_keeps_its_agents_for_a_while() {
+    let home = std::path::PathBuf::from("/profiles/1-a@example.com");
+    let own = |status: &str, since| Agent { home: Some(home.clone()), ..agent(7, status, since) };
+    let missed = || Ok(Listing { agents: vec![agent(1, "busy", 1)], missed: vec![home.clone()] });
+    let mut known = Known::default();
+    let begun = std::time::Instant::now();
+    let mut take = |found: &cswap_core::Result<Listing>, at| {
+        let look = known.begin();
+        let finished = known.take(look, found, begun + at);
+        (finished, known.agents().iter().map(|a| a.pid).collect::<Vec<_>>())
+    };
+    let second = std::time::Duration::from_secs(1);
+    let both = || found(&[agent(1, "busy", 1), own("waiting", 1)]);
+    assert_eq!(take(&both(), second * 0), (false, vec![7, 1]));
+    assert_eq!(take(&missed(), second), (false, vec![7, 1]));
+    // It finished while its profile couldn't be asked: still news.
+    assert_eq!(take(&found(&[agent(1, "busy", 1), own("idle", 2)]), second * 2), (true, vec![1, 7]));
+    // The time starts again with each answer.
+    assert_eq!(take(&missed(), second + KEEP), (false, vec![1, 7]));
+    assert_eq!(take(&missed(), second + KEEP * 2), (false, vec![1]));
+}
+
+#[test]
+fn agents_are_forgotten_when_claude_code_keeps_failing() {
+    let mut known = Known::default();
+    let begun = std::time::Instant::now();
+    let mut take = |found: &cswap_core::Result<Listing>, at| {
+        let look = known.begin();
+        known.take(look, found, begun + at);
+        known.agents().len()
+    };
+    let one = || found(&[agent(1, "busy", 1)]);
+    let second = std::time::Duration::from_secs(1);
+    assert_eq!(take(&one(), second * 0), 1);
+    assert_eq!(take(&Err(msg("no")), second), 1);
+    assert_eq!(take(&one(), second * 2), 1);
+    assert_eq!(take(&Err(msg("no")), second * 3 + KEEP), 1);
+    assert_eq!(take(&Err(msg("no")), second * 3 + KEEP * 2), 0);
+}
+
+#[test]
+fn an_older_look_does_not_undo_a_newer_one() {
+    let mut known = Known::default();
+    let now = std::time::Instant::now();
+    let (old, new) = (known.begin(), known.begin());
+    known.take(new, &found(&[agent(1, "idle", 9)]), now);
+    assert!(!known.take(old, &found(&[agent(1, "busy", 5)]), now));
+    assert_eq!(known.agents()[0].status.as_deref(), Some("idle"));
+}
+
+#[test]
+fn the_tray_lists_who_needs_the_person_and_who_works() {
+    assert_eq!(tray_rows(&[agent(1, "idle", 1), agent(2, "napping", 1)]), []);
+    let nameless = Agent { name: None, session_id: None, folder: r"C:\w\a&b\".into(), ..agent(3, "waiting", 1) };
+    let long = Agent { name: Some(format!("Fix\n{}", "é".repeat(60))), ..agent(4, "busy", 1) };
+    let rows = tray_rows(&[long, nameless]);
+    let seen: Vec<_> = rows.iter().map(|r| (r.id.as_str(), r.text.trim_start(), r.enabled)).collect();
+    let cut = format!("Fix {}…    shop", "é".repeat(35));
+    assert_eq!(
+        seen,
+        [
+            ("heading:waiting", "Needs you (1)", false),
+            ("agent:3-", "Unnamed session    a&&b", false),
+            ("heading:busy", "Working (1)", false),
+            ("agent:4-s4", cut.as_str(), true),
+        ]
+    );
+    let many: Vec<_> = (1..=TRAY_MAX as u32 + 2).map(|pid| agent(pid, "busy", 1)).collect();
+    let rows = tray_rows(&many);
+    assert_eq!(rows.len(), TRAY_MAX + 2);
+    assert_eq!((rows[0].text.as_str(), rows.last().unwrap().id.as_str()), ("Working (10)", "agent:"));
+    assert!(rows.last().unwrap().text.contains("2 more"));
+}
+
+#[test]
+fn an_agent_of_a_profile_that_was_missed_is_not_called_ended() {
+    let look = |missed| Listing { agents: Vec::new(), missed };
+    assert!(still_running(look(Vec::new()), 1, "s1").unwrap_err().to_string().contains("already ended"));
+    assert!(!still_running(look(vec!["/p".into()]), 1, "s1").unwrap_err().to_string().contains("ended"));
 }

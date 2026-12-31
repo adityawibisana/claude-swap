@@ -369,13 +369,6 @@ const pickedAgent = () => (openAgent && agents?.find((a) => agentKey(a) === open
 const soundOn = () => localStorageGet("cswap.agentSound") !== "off";
 const narrow = () => matchMedia("(max-width: 760px)").matches;
 
-/** Whether an agent that was at work in the list `before` is idle in `after`.
- *  One that is gone was closed or stopped, which is no news. */
-function someFinished(before, after) {
-  const idle = new Set(after.filter((a) => a.status === "idle").map(agentKey));
-  return (before || []).some((a) => (a.status === "busy" || a.status === "waiting") && idle.has(agentKey(a)));
-}
-
 /** Two quiet, rising notes. */
 function chime() {
   try {
@@ -407,23 +400,26 @@ async function loadAgents(fresh) {
   let done;
   agentsBusy = new Promise((ok) => { done = ok; });
   try {
-    const before = agents;
     agents = await call("list_agents");
-    if (soundOn() && someFinished(before, agents)) chime();
     agentsError = null;
-    if (openAgent && !pickedAgent()) openAgent = null; // it has ended
   } catch (e) {
     agentsError = String(e);
   } finally {
     agentsBusy = null;
     done();
   }
+  showAgents();
+}
+
+/** Redraw what shows the agents, after a new list or an error. */
+function showAgents() {
+  if (openAgent && !pickedAgent()) openAgent = null; // it has ended
   const waiting = (agents || []).filter((a) => a.status === "waiting").length;
   const badge = $("#agents-badge");
   badge.hidden = !waiting;
   badge.textContent = waiting;
   badge.setAttribute("aria-label", `${waiting} need you`);
-  if (view !== "agents") return;
+  if (view !== "agents" || document.hidden) return;
   if (!dialog.open) render();
   loadAgentInfo();
 }
@@ -867,7 +863,9 @@ backend.listen("open-agent", async ({ payload: key }) => {
   if (!key) return;
   if (!agents?.some((a) => agentKey(a) === key)) await loadAgents(true);
   if (openAgent === key || dialog.open) return;
-  if (!agents?.some((a) => agentKey(a) === key)) return toast("This agent has already ended.");
+  const agent = agents?.find((a) => agentKey(a) === key);
+  if (!agent) return toast(agentsError || "This agent has already ended.", !!agentsError);
+  if (!agent.sessionId) return; // the list doesn't open it either
   agentFilter = "all";
   pickAgent(key);
 });
@@ -875,11 +873,16 @@ backend.listen("open-agent", async ({ payload: key }) => {
 setView();
 refresh(true);
 setInterval(() => { if (!document.hidden) refresh(true); }, 30000);
-// Often while the list is on screen. Otherwise on the app's own beat, which
-// keeps going while the window is hidden: always for the sound, and now and
-// then for the count in the sidebar.
-let agentTick = 0;
+// Often while the list is on screen. The app looks by itself too, less often
+// but also while the window is closed, and sends what it saw.
 if (view !== "agents") loadAgents();
 setInterval(() => { if (!document.hidden && view === "agents") loadAgents(); }, 3000);
-backend.listen("tick", () => { if (soundOn() || (!document.hidden && ++agentTick % 3 === 0)) loadAgents(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadAgents(); });
+backend.listen("agents", ({ payload }) => { agents = payload; agentsError = null; showAgents(); });
+backend.listen("agent-finished", () => { if (soundOn()) chime(); });
+// The tray icon can't ask the system about this itself.
+const lessMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const tellMotion = () => call("less_motion", { on: lessMotion.matches }).catch(() => {});
+lessMotion.addEventListener("change", tellMotion);
+tellMotion();
 }

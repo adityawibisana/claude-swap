@@ -3,13 +3,13 @@
 //!
 //! All account logic lives in `cswap-core`. This file wires it to Tauri:
 //! commands for the window, the tray menu, and background threads that keep
-//! usage fresh and run auto-switch, keep the tray's agents current, and give
-//! the window a beat. Blocking work never runs on the UI thread.
+//! usage fresh and run auto-switch, keep the list of agents current, and move
+//! the tray icon. Blocking work never runs on the UI thread.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use cswap_core::{
-    agents::{self, Agent, Details},
+    agents::{self, Agent, Details, Known},
     autoswitch::{self, Event as AutoEvent},
     session,
     settings::Settings,
@@ -18,13 +18,13 @@ use cswap_core::{
 };
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
 use tauri::{
     image::Image,
-    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
@@ -33,8 +33,27 @@ use tauri_plugin_dialog::DialogExt;
 struct App {
     core: Arc<Core>,
     signin: Mutex<Option<SignIn>>,
-    /// What the tray lists, and when it was last asked for.
-    agents: Mutex<(Vec<Agent>, Option<Instant>)>,
+    agents: Mutex<Known>,
+    /// When the agents were last looked at.
+    looked: Mutex<Option<Instant>>,
+    tray: Mutex<Tray>,
+    light: Mutex<Light>,
+    light_changed: Condvar,
+}
+
+/// What the tray menu shows. Only the UI thread draws it.
+#[derive(Default)]
+struct Tray {
+    snap: Option<Snapshot>,
+    drawn: Option<(Menu<tauri::Wry>, Vec<Line>)>,
+}
+
+/// What decides how the tray icon looks.
+#[derive(Default)]
+struct Light {
+    working: bool,
+    /// The person asked their system for less motion.
+    still: bool,
 }
 
 type Cmd<T> = Result<T, String>;
@@ -279,128 +298,231 @@ fn pct(w: Option<&cswap_core::oauth::Window>) -> String {
         .unwrap_or_else(|| "–".into())
 }
 
-/// List the agents, and rebuild the tray if what it shows of them changed.
-/// When they can't be listed, the tray keeps the last ones.
+/// List the agents, for the window and the tray. Tells the window when one has
+/// finished.
 fn look_at_agents(app: &AppHandle) -> cswap_core::Result<Vec<Agent>> {
     let state = app.state::<App>();
+    let look = state.agents.lock().unwrap().begin();
     let found = agents::list(&state.core);
-    let changed = {
+    let now = Instant::now();
+    *state.looked.lock().unwrap() = Some(now);
+    let (finished, changed, known) = {
         let mut known = state.agents.lock().unwrap();
-        known.1 = Some(Instant::now());
-        match &found {
-            Ok(now) => {
-                let changed = agent_rows(&known.0) != agent_rows(now);
-                known.0 = now.clone();
-                changed
-            }
-            Err(_) => false,
-        }
+        let before = agents::tray_rows(known.agents());
+        let finished = known.take(look, &found, now);
+        (finished, before != agents::tray_rows(known.agents()), known.agents().to_vec())
     };
-    if changed {
-        if let Ok(snap) = state.core.snapshot(false) {
-            refresh_tray(app, &snap);
-        }
+    if finished {
+        let _ = app.emit("agent-finished", ());
     }
-    found
+    if changed {
+        redraw_tray(app);
+        let mut light = state.light.lock().unwrap();
+        light.working = state.agents.lock().unwrap().agents().iter().any(|a| a.status.as_deref() == Some("busy"));
+        drop(light);
+        state.light_changed.notify_all();
+    }
+    found.map(|_| known)
 }
 
-/// Keeps the tray's agents current while the window isn't asking for them.
+/// Looks at the agents whenever the window hasn't for a while, also when it is
+/// closed, and passes on what it saw.
 fn watch_agents(app: AppHandle) {
     const EVERY: Duration = Duration::from_secs(5);
     loop {
-        let asked = app.state::<App>().agents.lock().unwrap().1;
-        if asked.is_none_or(|t| t.elapsed() >= EVERY) {
-            let _ = look_at_agents(&app); // the Agents tab shows the error
-        }
-        thread::sleep(EVERY);
-    }
-}
-
-/// The most agents the tray lists under one heading.
-const TRAY_AGENTS: usize = 8;
-
-/// The tray's rows for the agents that need the person and those at work:
-/// the text, and the menu id of a row that can be clicked.
-fn agent_rows(agents: &[Agent]) -> Vec<(String, Option<String>)> {
-    let mut rows = Vec::new();
-    for (status, heading) in [("waiting", "Needs you"), ("busy", "Working")] {
-        let these: Vec<_> = agents.iter().filter(|a| a.status.as_deref() == Some(status)).collect();
-        if these.is_empty() {
+        let looked = *app.state::<App>().looked.lock().unwrap();
+        let wait = looked.map_or(Duration::ZERO, |t| EVERY.saturating_sub(t.elapsed()));
+        if !wait.is_zero() {
+            thread::sleep(wait);
             continue;
         }
-        rows.push((format!("{heading} ({})", these.len()), None));
-        for a in these.iter().take(TRAY_AGENTS) {
-            let mut name: String = a.name.as_deref().unwrap_or("Unnamed session").split_whitespace().collect::<Vec<_>>().join(" ");
-            if name.chars().count() > 40 {
-                name = name.chars().take(39).collect::<String>() + "…";
-            }
-            let folder = a.folder.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or_default();
-            // A single `&` would mark a shortcut key.
-            let text = format!("     {name}    {folder}").replace('&', "&&");
-            // The same key as `agentKey` in app.js.
-            let key = format!("{}-{}", a.pid, a.session_id.as_deref().unwrap_or_default());
-            rows.push((text.trim_end().to_string(), Some(format!("agent:{key}"))));
-        }
-        if these.len() > TRAY_AGENTS {
-            rows.push((format!("     {} more…", these.len() - TRAY_AGENTS), Some("agent:".into())));
+        // The Agents tab asks for itself, and shows the error.
+        if let Ok(agents) = look_at_agents(&app) {
+            let _ = app.emit("agents", agents);
         }
     }
-    rows
 }
 
-fn refresh_tray(app: &AppHandle, snap: &Snapshot) {
-    let Some(tray) = app.tray_by_id("main") else { return };
-    let build = || -> tauri::Result<Menu<tauri::Wry>> {
-        let menu = Menu::new(app)?;
-        for a in &snap.accounts {
-            let mark = if a.active { "●  " } else { "     " };
-            let name = a.alias.as_ref().map(|al| format!("{} ({al})", a.email)).unwrap_or_else(|| a.email.clone());
-            let detail = match a.status {
-                cswap_core::Status::Dead => "sign in again".to_string(),
-                cswap_core::Status::NoLogin => "no saved sign-in".to_string(),
-                _ if a.disabled => format!("paused · 5h {}", pct(a.five_hour.as_ref())),
-                _ => format!("5h {} · 7d {}", pct(a.five_hour.as_ref()), pct(a.seven_day.as_ref())),
-            };
-            let item = MenuItem::with_id(
-                app,
-                format!("switch:{}", a.number),
-                format!("{mark}{name}    {detail}"),
-                a.switchable,
-                None::<&str>,
-            )?;
-            menu.append(&item)?;
-        }
-        if snap.accounts.is_empty() {
-            menu.append(&MenuItem::with_id(app, "none", "No accounts saved yet", false, None::<&str>)?)?;
-        }
-        menu.append(&PredefinedMenuItem::separator(app)?)?;
-        let rows = agent_rows(&app.state::<App>().agents.lock().unwrap().0);
-        for (i, (text, id)) in rows.iter().enumerate() {
-            let heading = format!("agents-heading:{i}");
-            let id_or_heading = id.as_deref().unwrap_or(&heading);
-            menu.append(&MenuItem::with_id(app, id_or_heading, text, id.is_some(), None::<&str>)?)?;
-        }
-        if !rows.is_empty() {
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-        }
-        menu.append(&MenuItem::with_id(app, "best", "Switch to most quota left", snap.accounts.len() > 1, None::<&str>)?)?;
-        menu.append(&CheckMenuItem::with_id(app, "auto", "Auto-switch", true, snap.settings.auto_enabled, None::<&str>)?)?;
-        menu.append(&MenuItem::with_id(app, "open", "Open claude-swap…", true, None::<&str>)?)?;
-        menu.append(&PredefinedMenuItem::separator(app)?)?;
-        menu.append(&MenuItem::with_id(app, "quit", "Quit claude-swap", true, None::<&str>)?)?;
-        Ok(menu)
+/// While an agent works, a light circles the edge of the tray icon. It stands
+/// still when the person wants less motion, and on Linux, where the tray
+/// library writes a file for every new icon.
+fn move_light(app: AppHandle) {
+    const STEP: Duration = Duration::from_millis(90);
+    let (Ok(rest), Ok(strip)) = (
+        Image::from_bytes(include_bytes!("../icons/tray.png")),
+        // One lap, the frames below each other.
+        Image::from_bytes(include_bytes!("../icons/tray-working.png")),
+    ) else {
+        return;
     };
-    if let Ok(menu) = build() {
-        let _ = tray.set_menu(Some(menu));
+    let side = strip.width();
+    let frames: Vec<_> = strip.rgba().chunks_exact((side * side * 4) as usize).map(|f| Image::new(f, side, side)).collect();
+    let state = app.state::<App>();
+    let mut shown = None; // the frame on the icon, `None` for the icon at rest
+    loop {
+        let next = {
+            let mut light = state.light.lock().unwrap();
+            loop {
+                let next = match shown {
+                    _ if !light.working => None,
+                    Some(i) if !light.still && !cfg!(target_os = "linux") => Some((i + 1) % frames.len()),
+                    _ => Some(0),
+                };
+                if next != shown {
+                    break next;
+                }
+                light = state.light_changed.wait(light).unwrap();
+            }
+        };
+        if let Some(tray) = app.tray_by_id("main") {
+            let _ = tray.set_icon(Some(next.map_or(&rest, |i| &frames[i]).clone()));
+        }
+        shown = next;
+        thread::sleep(STEP);
     }
-    let active = snap.accounts.iter().find(|a| a.active);
-    let tip = match active {
-        Some(a) => format!("claude-swap: {} · 5h {}", a.email, pct(a.five_hour.as_ref())),
-        None => "claude-swap".to_string(),
-    };
-    let _ = tray.set_tooltip(Some(tip));
-    #[cfg(target_os = "macos")]
-    let _ = tray.set_title(active.map(|a| pct(a.five_hour.as_ref())));
+}
+
+#[tauri::command]
+fn less_motion(state: State<'_, App>, on: bool) {
+    state.light.lock().unwrap().still = on;
+    state.light_changed.notify_all();
+}
+
+/// One line of the tray menu.
+#[derive(Clone, PartialEq)]
+enum Line {
+    Item { id: String, text: String, enabled: bool },
+    Check { id: String, text: String, on: bool },
+    Separator,
+}
+
+impl Line {
+    fn item(id: impl Into<String>, text: impl Into<String>, enabled: bool) -> Self {
+        Line::Item { id: id.into(), text: text.into(), enabled }
+    }
+
+    /// Whether an item that shows `self` can be made to show `other`.
+    fn becomes(&self, other: &Line) -> bool {
+        match (self, other) {
+            (Line::Item { id: a, .. }, Line::Item { id: b, .. }) | (Line::Check { id: a, .. }, Line::Check { id: b, .. }) => a == b,
+            (Line::Separator, Line::Separator) => true,
+            _ => false,
+        }
+    }
+
+    fn insert(&self, app: &AppHandle, menu: &Menu<tauri::Wry>, at: usize) -> tauri::Result<()> {
+        match self {
+            Line::Item { id, text, enabled } => menu.insert(&MenuItem::with_id(app, id, text, *enabled, None::<&str>)?, at),
+            Line::Check { id, text, on } => menu.insert(&CheckMenuItem::with_id(app, id, text, true, *on, None::<&str>)?, at),
+            Line::Separator => menu.insert(&PredefinedMenuItem::separator(app)?, at),
+        }
+    }
+}
+
+fn tray_lines(snap: &Snapshot, agents: &[Agent]) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for a in &snap.accounts {
+        let mark = if a.active { "●  " } else { "     " };
+        let name = a.alias.as_ref().map(|al| format!("{} ({al})", a.email)).unwrap_or_else(|| a.email.clone());
+        let detail = match a.status {
+            cswap_core::Status::Dead => "sign in again".to_string(),
+            cswap_core::Status::NoLogin => "no saved sign-in".to_string(),
+            _ if a.disabled => format!("paused · 5h {}", pct(a.five_hour.as_ref())),
+            _ => format!("5h {} · 7d {}", pct(a.five_hour.as_ref()), pct(a.seven_day.as_ref())),
+        };
+        lines.push(Line::item(format!("switch:{}", a.number), format!("{mark}{name}    {detail}"), a.switchable));
+    }
+    if snap.accounts.is_empty() {
+        lines.push(Line::item("none", "No accounts saved yet", false));
+    }
+    lines.push(Line::Separator);
+    let rows = agents::tray_rows(agents);
+    if !rows.is_empty() {
+        lines.extend(rows.into_iter().map(|r| Line::item(r.id, r.text, r.enabled)));
+        lines.push(Line::Separator);
+    }
+    lines.push(Line::item("best", "Switch to most quota left", snap.accounts.len() > 1));
+    lines.push(Line::Check { id: "auto".into(), text: "Auto-switch".into(), on: snap.settings.auto_enabled });
+    lines.push(Line::item("open", "Open claude-swap…", true));
+    lines.push(Line::Separator);
+    lines.push(Line::item("quit", "Quit claude-swap", true));
+    lines
+}
+
+/// Make `menu`, which shows `old`, show `new`, touching only the lines that
+/// differ.
+fn change_menu(app: &AppHandle, menu: &Menu<tauri::Wry>, old: &[Line], new: &[Line]) -> tauri::Result<()> {
+    let start = old.iter().zip(new).take_while(|(a, b)| a.becomes(b)).count();
+    let most = old.len().min(new.len()) - start;
+    let end = old.iter().rev().zip(new.iter().rev()).take(most).take_while(|(a, b)| a.becomes(b)).count();
+    for _ in start..old.len() - end {
+        menu.remove_at(start)?;
+    }
+    for (i, line) in new.iter().enumerate().take(new.len() - end).skip(start) {
+        line.insert(app, menu, i)?;
+    }
+    let items = menu.items()?;
+    for (i, line) in new.iter().enumerate() {
+        let was = if i < start {
+            Some(&old[i])
+        } else if i >= new.len() - end {
+            Some(&old[old.len() - (new.len() - i)])
+        } else {
+            None
+        };
+        match (&items[i], line) {
+            (MenuItemKind::MenuItem(item), Line::Item { text, enabled, .. }) if was.is_some_and(|w| w != line) => {
+                item.set_text(text)?;
+                item.set_enabled(*enabled)?;
+            }
+            // A click ticks it by itself, so what was drawn doesn't tell.
+            (MenuItemKind::Check(item), Line::Check { on, .. }) => item.set_checked(*on)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Show `snap` in the tray.
+fn refresh_tray(app: &AppHandle, snap: &Snapshot) {
+    app.state::<App>().tray.lock().unwrap().snap = Some(snap.clone());
+    redraw_tray(app);
+}
+
+/// Draw the tray from what is known now. The UI thread does it, so two redraws
+/// can't mix. The menu is changed in place: on macOS, replacing it would close
+/// it while the person is reading it.
+fn redraw_tray(app: &AppHandle) {
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        let state = app.state::<App>();
+        let (Some(tray), mut shown) = (app.tray_by_id("main"), state.tray.lock().unwrap()) else { return };
+        let Some(snap) = shown.snap.clone() else { return };
+        let lines = tray_lines(&snap, state.agents.lock().unwrap().agents());
+        let kept = shown.drawn.take().filter(|(menu, old)| change_menu(&app, menu, old, &lines).is_ok());
+        shown.drawn = match kept {
+            Some((menu, _)) => Some((menu, lines)),
+            None => {
+                let build = || -> tauri::Result<Menu<tauri::Wry>> {
+                    let menu = Menu::new(&app)?;
+                    for (i, line) in lines.iter().enumerate() {
+                        line.insert(&app, &menu, i)?;
+                    }
+                    tray.set_menu(Some(menu.clone()))?;
+                    Ok(menu)
+                };
+                build().ok().map(|menu| (menu, lines))
+            }
+        };
+        let active = snap.accounts.iter().find(|a| a.active);
+        let tip = match active {
+            Some(a) => format!("claude-swap: {} · 5h {}", a.email, pct(a.five_hour.as_ref())),
+            None => "claude-swap".to_string(),
+        };
+        let _ = tray.set_tooltip(Some(tip));
+        #[cfg(target_os = "macos")]
+        let _ = tray.set_title(active.map(|a| pct(a.five_hour.as_ref())));
+    });
 }
 
 fn show_window(app: &AppHandle) {
@@ -505,7 +627,11 @@ fn main() {
         .manage(App {
             core,
             signin: Mutex::new(None),
-            agents: Mutex::new((Vec::new(), None)),
+            agents: Mutex::default(),
+            looked: Mutex::default(),
+            tray: Mutex::default(),
+            light: Mutex::default(),
+            light_changed: Condvar::new(),
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
@@ -520,6 +646,7 @@ fn main() {
             agent_details,
             stop_agent,
             send_to_agent,
+            less_motion,
             open_terminal,
             open_vscode,
             pick_folder,
@@ -547,16 +674,10 @@ fn main() {
             if let Ok(snap) = app.state::<App>().core.snapshot(false) {
                 refresh_tray(&handle, &snap);
             }
-            let watched = handle.clone();
+            let (watched, lit) = (handle.clone(), handle.clone());
             thread::spawn(move || watch_agents(watched));
-            let beat = handle.clone();
+            thread::spawn(move || move_light(lit));
             thread::spawn(move || background(handle));
-            // A hidden window's own timers may be slowed down, so the app
-            // tells it when to look at the agents again.
-            thread::spawn(move || loop {
-                thread::sleep(Duration::from_secs(5));
-                let _ = beat.emit("tick", ());
-            });
             Ok(())
         })
         .build(tauri::generate_context!())
