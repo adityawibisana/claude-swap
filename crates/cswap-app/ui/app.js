@@ -366,7 +366,35 @@ let sendingTo = null;
 // which: the process does.
 const agentKey = (a) => `${a.pid}-${a.sessionId ?? ""}`;
 const pickedAgent = () => (openAgent && agents?.find((a) => agentKey(a) === openAgent)) || null;
+const soundOn = () => localStorageGet("cswap.agentSound") !== "off";
 const narrow = () => matchMedia("(max-width: 760px)").matches;
+
+/** Whether an agent that was at work in the list `before` is idle in `after`.
+ *  One that is gone was closed or stopped, which is no news. */
+function someFinished(before, after) {
+  const idle = new Set(after.filter((a) => a.status === "idle").map(agentKey));
+  return (before || []).some((a) => (a.status === "busy" || a.status === "waiting") && idle.has(agentKey(a)));
+}
+
+/** Two quiet, rising notes. */
+function chime() {
+  try {
+    const ctx = new AudioContext();
+    ctx.resume();
+    [[659.25, 0], [880, 0.16]].forEach(([pitch, wait], i, notes) => {
+      const at = ctx.currentTime + 0.05 + wait;
+      const note = ctx.createOscillator(), volume = ctx.createGain();
+      note.frequency.value = pitch;
+      volume.gain.setValueAtTime(0, at);
+      volume.gain.linearRampToValueAtTime(0.08, at + 0.02);
+      volume.gain.exponentialRampToValueAtTime(0.0001, at + 0.7);
+      note.connect(volume).connect(ctx.destination);
+      note.start(at);
+      note.stop(at + 0.75);
+      if (i === notes.length - 1) note.onended = () => ctx.close();
+    });
+  } catch {} // no sound output
+}
 
 /** Ask what is running, and redraw what shows it. One request at a time;
  *  with `fresh`, one that starts after whatever is running now. */
@@ -379,7 +407,9 @@ async function loadAgents(fresh) {
   let done;
   agentsBusy = new Promise((ok) => { done = ok; });
   try {
+    const before = agents;
     agents = await call("list_agents");
+    if (soundOn() && someFinished(before, agents)) chime();
     agentsError = null;
     if (openAgent && !pickedAgent()) openAgent = null; // it has ended
   } catch (e) {
@@ -544,7 +574,8 @@ function stopDialog(a) {
 }
 
 function viewAgents() {
-  const top = `<header class="top"><div><h1>Agents</h1><p class="sub">Every Claude Code session running on this computer, and what it is doing now.</p></div></header>`;
+  const top = `<header class="top"><div><h1>Agents</h1><p class="sub">Every Claude Code session running on this computer, and what it is doing now.</p></div>
+    <div class="row"><span style="font-weight:600">Sound when done</span><button class="switch" id="agent-sound" role="switch" aria-checked="${soundOn()}" aria-label="Play a soft sound when an agent finishes" data-act="agent-sound"></button></div></header>`;
   const problem = `<div id="agents-problem">${agentsError ? `<div class="notice warn">${esc(agentsError)}${agents ? " This is the last list that arrived." : ""}</div>` : ""}</div>`;
   if (!agents) return top + problem + (agentsError ? "" : `<p class="meta" style="display:flex;gap:10px;align-items:center"><span class="spin"></span>Looking for agents…</p>`);
   if (!agents.length) return top + problem + `<section class="panel empty"><h2>No agents running</h2><p class="sub" style="margin:0 auto">Start Claude Code in a terminal or VS Code and it shows up here.</p></section>`;
@@ -752,6 +783,7 @@ document.addEventListener("click", async (ev) => {
     }
     case "agent-open": pickAgent(el.dataset.v); break;
     case "agent-close": closeAgent(); break;
+    case "agent-sound": localStorageSet("cswap.agentSound", soundOn() ? "off" : "on"); render(); if (soundOn()) chime(); break;
     case "agent-subs": subsOpen = !subsOpen; render(); break;
     case "agent-send": await sendMessage(); break;
     case "agent-stop": { const a = pickedAgent(); if (a) stopDialog(a); break; }
@@ -827,12 +859,27 @@ window.addEventListener("hashchange", setView);
 
 backend.listen("changed", () => { if (!dialog.open && openMenu === null && !document.activeElement?.matches("input,select")) refresh(false); });
 backend.listen("notice", (e) => toast(e.payload));
+// An agent clicked in the tray; without a key, the whole list.
+backend.listen("open-agent", async ({ payload: key }) => {
+  if (dialog.open) return;
+  location.hash = "#agents";
+  setView(); // the hash's own event comes later
+  if (!key) return;
+  if (!agents?.some((a) => agentKey(a) === key)) await loadAgents(true);
+  if (openAgent === key || dialog.open) return;
+  if (!agents?.some((a) => agentKey(a) === key)) return toast("This agent has already ended.");
+  agentFilter = "all";
+  pickAgent(key);
+});
 
 setView();
 refresh(true);
 setInterval(() => { if (!document.hidden) refresh(true); }, 30000);
-// Often while the list is on screen, now and then for the count in the sidebar.
+// Often while the list is on screen. Otherwise on the app's own beat, which
+// keeps going while the window is hidden: always for the sound, and now and
+// then for the count in the sidebar.
 let agentTick = 0;
 if (view !== "agents") loadAgents();
-setInterval(() => { if (!document.hidden && (view === "agents" || ++agentTick % 5 === 0)) loadAgents(); }, 3000);
+setInterval(() => { if (!document.hidden && view === "agents") loadAgents(); }, 3000);
+backend.listen("tick", () => { if (soundOn() || (!document.hidden && ++agentTick % 3 === 0)) loadAgents(); });
 }

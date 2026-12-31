@@ -46,11 +46,11 @@ Click **Add account**, open the link in a private window, sign in, paste the cod
 
 ### See what your agents are doing
 
-**Agents** lists every Claude Code session running on this computer: which ones need you, which are working and which are idle. Click one to see what it is about: what you asked, its latest reply, its last step and its subagents, to send it a message, or to stop it. A message can give it more to do, but can't answer a permission prompt.
+**Agents** lists every Claude Code session running on this computer: which ones need you, which are working and which are idle. Click one to see what it is about: what you asked, its latest reply, its last step and its subagents, to send it a message, or to stop it. A message can give it more to do, but can't answer a permission prompt. A soft sound plays when an agent finishes, also while the window is closed; the switch at the top turns it off.
 
 ### Lives in the tray
 
-Close the window and claude-swap keeps running in the system tray (the menu bar on macOS). The tray menu shows each account's usage and switches with one click.
+Close the window and claude-swap keeps running in the system tray (the menu bar on macOS). The tray menu shows each account's usage and switches with one click. It also lists the agents that need you and those that are working; click one to open it.
 
 ## Get it running
 

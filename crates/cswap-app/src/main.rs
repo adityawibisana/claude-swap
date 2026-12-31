@@ -2,8 +2,8 @@
 //! tray icon that does the same without opening it.
 //!
 //! All account logic lives in `cswap-core`. This file wires it to Tauri:
-//! commands for the window, the tray menu, and one background thread that
-//! keeps usage fresh and runs auto-switch. Blocking work never runs on the UI
+//! commands for the window, the tray menu, one background thread that keeps
+//! usage fresh and runs auto-switch, and one that gives the window a beat. Blocking work never runs on the UI
 //! thread.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -33,6 +33,8 @@ use tauri_plugin_dialog::DialogExt;
 struct App {
     core: Arc<Core>,
     signin: Mutex<Option<SignIn>>,
+    /// What the tray lists, and when it was last asked for.
+    agents: Mutex<(Vec<Agent>, Option<Instant>)>,
 }
 
 type Cmd<T> = Result<T, String>;
@@ -117,9 +119,8 @@ async fn set_settings(app: AppHandle, state: State<'_, App>, settings: Settings)
 }
 
 #[tauri::command]
-async fn list_agents(state: State<'_, App>) -> Cmd<Vec<Agent>> {
-    let core = state.core.clone();
-    blocking(move || agents::list(&core)).await
+async fn list_agents(app: AppHandle) -> Cmd<Vec<Agent>> {
+    blocking(move || look_at_agents(&app)).await
 }
 
 #[tauri::command]
@@ -278,6 +279,69 @@ fn pct(w: Option<&cswap_core::oauth::Window>) -> String {
         .unwrap_or_else(|| "–".into())
 }
 
+/// List the agents, and rebuild the tray if what it shows of them changed.
+fn look_at_agents(app: &AppHandle) -> cswap_core::Result<Vec<Agent>> {
+    let state = app.state::<App>();
+    let found = agents::list(&state.core);
+    let now = found.as_deref().unwrap_or_default().to_vec();
+    let changed = {
+        let mut known = state.agents.lock().unwrap();
+        let changed = agent_rows(&known.0) != agent_rows(&now);
+        *known = (now, Some(Instant::now()));
+        changed
+    };
+    if changed {
+        if let Ok(snap) = state.core.snapshot(false) {
+            refresh_tray(app, &snap);
+        }
+    }
+    found
+}
+
+/// Keeps the tray's agents current while the window isn't asking for them.
+fn watch_agents(app: AppHandle) {
+    const EVERY: Duration = Duration::from_secs(5);
+    loop {
+        let asked = app.state::<App>().agents.lock().unwrap().1;
+        if asked.is_none_or(|t| t.elapsed() >= EVERY) {
+            let _ = look_at_agents(&app); // the Agents tab shows the error
+        }
+        thread::sleep(EVERY);
+    }
+}
+
+/// The most agents the tray lists under one heading.
+const TRAY_AGENTS: usize = 8;
+
+/// The tray's rows for the agents that need the person and those at work:
+/// the text, and the menu id of a row that can be clicked.
+fn agent_rows(agents: &[Agent]) -> Vec<(String, Option<String>)> {
+    let mut rows = Vec::new();
+    for (status, heading) in [("waiting", "Needs you"), ("busy", "Working")] {
+        let these: Vec<_> = agents.iter().filter(|a| a.status.as_deref() == Some(status)).collect();
+        if these.is_empty() {
+            continue;
+        }
+        rows.push((format!("{heading} ({})", these.len()), None));
+        for a in these.iter().take(TRAY_AGENTS) {
+            let mut name: String = a.name.as_deref().unwrap_or("Unnamed session").split_whitespace().collect::<Vec<_>>().join(" ");
+            if name.chars().count() > 40 {
+                name = name.chars().take(39).collect::<String>() + "…";
+            }
+            let folder = a.folder.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or_default();
+            // A single `&` would mark a shortcut key.
+            let text = format!("     {name}    {folder}").replace('&', "&&");
+            // The same key as `agentKey` in app.js.
+            let key = format!("{}-{}", a.pid, a.session_id.as_deref().unwrap_or_default());
+            rows.push((text.trim_end().to_string(), Some(format!("agent:{key}"))));
+        }
+        if these.len() > TRAY_AGENTS {
+            rows.push((format!("     {} more…", these.len() - TRAY_AGENTS), Some("agent:".into())));
+        }
+    }
+    rows
+}
+
 fn refresh_tray(app: &AppHandle, snap: &Snapshot) {
     let Some(tray) = app.tray_by_id("main") else { return };
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
@@ -304,6 +368,15 @@ fn refresh_tray(app: &AppHandle, snap: &Snapshot) {
             menu.append(&MenuItem::with_id(app, "none", "No accounts saved yet", false, None::<&str>)?)?;
         }
         menu.append(&PredefinedMenuItem::separator(app)?)?;
+        let rows = agent_rows(&app.state::<App>().agents.lock().unwrap().0);
+        for (i, (text, id)) in rows.iter().enumerate() {
+            let heading = format!("agents-heading:{i}");
+            let id_or_heading = id.as_deref().unwrap_or(&heading);
+            menu.append(&MenuItem::with_id(app, id_or_heading, text, id.is_some(), None::<&str>)?)?;
+        }
+        if !rows.is_empty() {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
         menu.append(&MenuItem::with_id(app, "best", "Switch to most quota left", snap.accounts.len() > 1, None::<&str>)?)?;
         menu.append(&CheckMenuItem::with_id(app, "auto", "Auto-switch", true, snap.settings.auto_enabled, None::<&str>)?)?;
         menu.append(&MenuItem::with_id(app, "open", "Open claude-swap…", true, None::<&str>)?)?;
@@ -361,7 +434,10 @@ fn on_menu(app: &AppHandle, id: &str) {
             });
         }
         other => {
-            if let Some(n) = other.strip_prefix("switch:").and_then(|n| n.parse::<u32>().ok()) {
+            if let Some(key) = other.strip_prefix("agent:") {
+                show_window(&app);
+                let _ = app.emit("open-agent", key);
+            } else if let Some(n) = other.strip_prefix("switch:").and_then(|n| n.parse::<u32>().ok()) {
                 thread::spawn(move || {
                     if let Err(e) = core.switch_to(n, "Tray") {
                         let _ = app.emit("notice", e.to_string());
@@ -423,6 +499,7 @@ fn main() {
         .manage(App {
             core,
             signin: Mutex::new(None),
+            agents: Mutex::new((Vec::new(), None)),
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
@@ -464,7 +541,16 @@ fn main() {
             if let Ok(snap) = app.state::<App>().core.snapshot(false) {
                 refresh_tray(&handle, &snap);
             }
+            let watched = handle.clone();
+            thread::spawn(move || watch_agents(watched));
+            let beat = handle.clone();
             thread::spawn(move || background(handle));
+            // A hidden window's own timers may be slowed down, so the app
+            // tells it when to look at the agents again.
+            thread::spawn(move || loop {
+                thread::sleep(Duration::from_secs(5));
+                let _ = beat.emit("tick", ());
+            });
             Ok(())
         })
         .build(tauri::generate_context!())
