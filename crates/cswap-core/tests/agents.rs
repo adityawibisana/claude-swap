@@ -80,7 +80,7 @@ fn details_tell_what_a_session_is_about() {
     fs::write(dir.join("s-1.jsonl"), lines.join("\n")).unwrap();
     let homes = [tmp.path().join("missing"), tmp.path().to_path_buf()];
 
-    let d = details_in(&homes, "s-1").unwrap().unwrap();
+    let d = details_in(&homes, "s-1", None).unwrap().unwrap();
     assert_eq!(d.first_prompt.as_deref(), Some("Fix the login"));
     assert_eq!(d.last_prompt.unwrap().chars().count(), 601);
     assert_eq!(d.prompts, 2);
@@ -88,8 +88,8 @@ fn details_tell_what_a_session_is_about() {
     assert_eq!(d.last_step.as_deref(), Some("Edit: login.rs"));
     assert_eq!((d.branch.as_deref(), d.model.as_deref()), (Some("fix"), Some("claude-x")));
 
-    assert_eq!(details_in(&homes, "s-2").unwrap(), None);
-    assert!(details_in(&homes, "../s-1").is_err());
+    assert_eq!(details_in(&homes, "s-2", None).unwrap(), None);
+    assert!(details_in(&homes, "../s-1", None).is_err());
 }
 
 #[test]
@@ -99,6 +99,29 @@ fn a_step_never_shows_the_command() {
     fs::create_dir_all(&dir).unwrap();
     let line = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"curl -H secret"}}]}}"#;
     fs::write(dir.join("s.jsonl"), line).unwrap();
-    let d = details_in(&[tmp.path().to_path_buf()], "s").unwrap().unwrap();
+    let d = details_in(&[tmp.path().to_path_buf()], "s", None).unwrap().unwrap();
     assert_eq!(d.last_step.as_deref(), Some("Bash"));
+}
+
+#[test]
+fn subagents_are_listed_working_first_without_the_cut_off_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("projects").join("p");
+    let dir = project.join("s").join("subagents");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(project.join("s.jsonl"), "").unwrap();
+    let add = |id: &str, meta: &str, wrote_secs: i64| {
+        fs::write(dir.join(format!("agent-{id}.meta.json")), meta).unwrap();
+        let log = dir.join(format!("agent-{id}.jsonl"));
+        fs::write(&log, "").unwrap();
+        filetime::set_file_mtime(&log, filetime::FileTime::from_unix_time(wrote_secs, 0)).unwrap();
+    };
+    add("a", r#"{"agentType":"Explore","description":"Old and done","finished":true}"#, 100);
+    add("b", r#"{"agentType":"Explore","description":"Cut off"}"#, 100);
+    add("c", r#"{"agentType":"web-fetch","description":"Newer and done","finished":true}"#, 300);
+    add("d", r#"{"agentType":"fork"}"#, 250);
+    let d = details_in(&[tmp.path().to_path_buf()], "s", Some(200_000)).unwrap().unwrap();
+    let seen: Vec<_> = d.subagents.iter().map(|s| (s.about.as_str(), s.finished)).collect();
+    assert_eq!(seen, [("fork", false), ("Newer and done", true), ("Old and done", true)]);
+    assert_eq!(d.subagents[1].kind.as_deref(), Some("web-fetch"));
 }

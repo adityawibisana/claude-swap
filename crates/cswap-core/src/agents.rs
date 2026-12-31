@@ -19,6 +19,12 @@
 //! person sent is a `user` entry whose `origin.kind` is `human`; `isSidechain`
 //! marks a subagent's entries. A step is described by the tool's own
 //! description or file name, never by the command, which may hold a secret.
+//!
+//! Subagents are in the folder `<sessionId>/subagents` beside the transcript:
+//! `agent-<id>.meta.json` with a `description`, an `agentType` and, once it is
+//! done, `finished: true`, next to the subagent's own `agent-<id>.jsonl`. One
+//! that was cut off never gets `finished`, so an unfinished one counts as
+//! working only if it wrote something since the session's process started.
 
 use crate::{
     core::Core,
@@ -152,17 +158,28 @@ pub struct Details {
     pub last_step: Option<String>,
     pub branch: Option<String>,
     pub model: Option<String>,
+    /// Working ones first, then the newest.
+    pub subagents: Vec<Subagent>,
 }
 
-/// What session `id` is about. `None` when it has no transcript yet.
-pub fn details(core: &Core, id: &str) -> Result<Option<Details>> {
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Subagent {
+    pub about: String,
+    pub kind: Option<String>,
+    pub finished: bool,
+}
+
+/// What session `id`, whose process started at `since`, is about. `None` when
+/// it has no transcript yet.
+pub fn details(core: &Core, id: &str, since: Option<i64>) -> Result<Option<Details>> {
     let mut homes = vec![core.paths.config_home()];
     homes.extend(profiles(&core.store.root).into_iter().map(|(dir, _)| dir));
-    details_in(&homes, id)
+    details_in(&homes, id, since)
 }
 
 /// `details`, looking in the given config folders.
-pub fn details_in(homes: &[PathBuf], id: &str) -> Result<Option<Details>> {
+pub fn details_in(homes: &[PathBuf], id: &str, since: Option<i64>) -> Result<Option<Details>> {
     // The id becomes a file name, so nothing that could leave the folder.
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(msg("That isn't a session."));
@@ -184,7 +201,36 @@ pub fn details_in(homes: &[PathBuf], id: &str) -> Result<Option<Details>> {
             d.read(&entry);
         }
     }
+    d.subagents = subagents(&path.with_extension("").join("subagents"), since.unwrap_or(0));
     Ok(Some(d))
+}
+
+fn subagents(dir: &Path, since: i64) -> Vec<Subagent> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<(i64, Subagent)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let stem = path.file_name()?.to_str()?.strip_suffix(".meta.json")?.to_string();
+            let meta: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            let wrote = modified_ms(&dir.join(format!("{stem}.jsonl"))).or_else(|| modified_ms(&path))?;
+            let finished = meta["finished"] == true;
+            if !finished && wrote < since {
+                return None;
+            }
+            let kind = meta["agentType"].as_str().map(str::to_string);
+            let about = meta["description"].as_str().map(str::trim).filter(|d| !d.is_empty());
+            let about = clip(about.or(kind.as_deref()).unwrap_or("Subagent"), 160);
+            Some((wrote, Subagent { about, kind, finished }))
+        })
+        .collect();
+    found.sort_by_key(|(wrote, s)| (s.finished, std::cmp::Reverse(*wrote)));
+    found.into_iter().map(|(_, s)| s).collect()
+}
+
+fn modified_ms(path: &Path) -> Option<i64> {
+    let at = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
 }
 
 impl Details {

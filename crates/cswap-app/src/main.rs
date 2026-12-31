@@ -123,9 +123,9 @@ async fn list_agents(state: State<'_, App>) -> Cmd<Vec<Agent>> {
 }
 
 #[tauri::command]
-async fn agent_details(state: State<'_, App>, id: String) -> Cmd<Option<Details>> {
+async fn agent_details(state: State<'_, App>, id: String, since: Option<i64>) -> Cmd<Option<Details>> {
     let core = state.core.clone();
-    blocking(move || agents::details(&core, &id)).await
+    blocking(move || agents::details(&core, &id, since)).await
 }
 
 #[tauri::command]

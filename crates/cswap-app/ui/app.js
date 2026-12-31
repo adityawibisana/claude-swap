@@ -67,6 +67,7 @@ const demoBackend = () => {
           lastPrompt: "Good. Add a test for the expired case too.", prompts: 3,
           lastReply: "The redirect kept the old session cookie, so the sign-in page sent people straight back. I now clear it first, and I'm adding a test that starts with an expired session.",
           lastStep: "Bash: Run the sign-in tests", branch: "fix/login-loop", model: "claude-opus-5-6",
+          subagents: [{ about: "Find every redirect", kind: "Explore", finished: false }, { about: "Check cookie rules", kind: "web-fetch", finished: true }],
         };
         case "open_terminal":
         case "open_vscode": return accounts.find((a) => a.number === args.number).email;
@@ -342,7 +343,7 @@ let agents = null;
 let agentsError = null;
 let agentsBusy = false;
 let agentFilter = "all";
-let openAgent = null; // the session id of the expanded row
+let openAgent = null; // the session id of the agent in the side panel
 let agentInfo = null; // its details; undefined while loading, null when it has none
 let agentInfoError = null;
 
@@ -370,8 +371,8 @@ async function loadAgents() {
 async function loadAgentInfo() {
   const id = openAgent;
   let info = null, error = null;
-  try { info = await call("agent_details", { id }); } catch (e) { error = String(e); }
-  if (id === openAgent) { agentInfo = info; agentInfoError = error; } // else another row was opened meanwhile
+  try { info = await call("agent_details", { id, since: agents?.find((a) => a.sessionId === id)?.startedAt ?? null }); } catch (e) { error = String(e); }
+  if (id === openAgent) { agentInfo = info; agentInfoError = error; } // else another one was picked meanwhile
 }
 
 async function toggleAgent(id) {
@@ -380,18 +381,33 @@ async function toggleAgent(id) {
   agentInfoError = null;
   render();
   if (openAgent) { await loadAgentInfo(); if (view === "agents") render(); }
+  // In a narrow window the panel is below the list.
+  if (openAgent && matchMedia("(max-width: 760px)").matches) $(".about")?.scrollIntoView();
 }
 
-function agentDetails(a) {
+function agentPanel(a) {
   const d = agentInfo;
   const item = (label, text, wide) => (text ? `<div${wide ? ' class="wide"' : ""}><dt>${label}</dt><dd>${esc(text)}</dd></div>` : "");
-  const facts = item("Folder", a.folder) + item("Branch", d?.branch) + item("Model", d?.model) + item("Your messages", d?.prompts);
+  const facts = `<dl>${item("Folder", a.folder, true)}${item("Running", running(a.startedAt))}${item("Branch", d?.branch)}${item("Model", d?.model)}${item("Account", a.profile)}</dl>`;
   let about = "";
   if (agentInfoError) about = `<p class="meta">${esc(agentInfoError)}</p>`;
   else if (d === undefined) about = `<p class="meta"><span class="spin"></span></p>`;
   else if (!d || !(d.firstPrompt || d.lastReply)) about = `<p class="meta">Nothing has been said in this session yet.</p>`;
   else about = `<dl>${item("Started with", d.firstPrompt, true)}${item("Latest request", d.lastPrompt, true)}${item("Latest reply", d.lastReply, true)}${item("Last step", d.lastStep, true)}</dl>`;
-  return `<tr class="about"><td colspan="4">${about}<dl>${facts}</dl></td></tr>`;
+  const subs = d?.subagents || [];
+  const shown = subs.slice(0, 6);
+  const subagents = subs.length
+    ? `<div><h3>Subagents</h3><ul class="subs">${shown.map((s) => `<li><div><b>${esc(s.about)}</b>${s.kind && s.kind !== s.about ? `<div class="meta">${esc(s.kind)}</div>` : ""}</div><span class="${s.finished ? "meta" : "live"}">${s.finished ? "Finished" : "Working"}</span></li>`).join("")}</ul>${subs.length > shown.length ? `<p class="meta">and ${subs.length - shown.length} more</p>` : ""}</div>` : "";
+  return `<section class="panel about" aria-label="${esc(a.name || "Unnamed session")}">
+    <div class="about-head"><div>${agentTag(a)}<h2>${esc(a.name || "Unnamed session")}</h2>${a.status === "waiting" && a.waitingFor ? `<div class="meta">Waiting for: ${esc(a.waitingFor)}</div>` : ""}</div>
+      <button class="icon-btn" id="agent-close" data-act="agent-open" data-v="${esc(a.sessionId)}" aria-label="Close details"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    ${facts}${about}${subagents}
+  </section>`;
+}
+
+function agentTag(a) {
+  const [cls, label] = agentStates[a.status] || ["muted", a.status || "Running"];
+  return `<span class="tag ${cls}">${esc(label)}</span>`;
 }
 
 const agentStates = { waiting: ["warn", "Needs you"], busy: ["active", "Working"], idle: ["muted", "Idle"] };
@@ -412,16 +428,15 @@ function viewAgents() {
   const filters = [["all", "All"], ...Object.entries(agentStates).map(([k, [, label]]) => [k, label])]
     .map(([k, label]) => `<button class="filter" id="f-${k}" data-act="agent-filter" data-v="${k}" aria-pressed="${agentFilter === k}">${label} ${k === "all" ? agents.length : agents.filter((a) => a.status === k).length}</button>`).join("");
   const rows = agents.filter((a) => agentFilter === "all" || a.status === agentFilter).map((a) => {
-    const [cls, label] = agentStates[a.status] || ["muted", a.status || "Running"];
-    const notes = [a.status === "waiting" && a.waitingFor, a.kind === "background" && "background", a.profile && `as ${a.profile}`].filter(Boolean).join(" · ");
+    const folder = a.folder.split(/[\\/]/).filter(Boolean).pop() || a.folder;
+    const notes = [folder, a.status === "waiting" && a.waitingFor, a.kind === "background" && "background", a.profile && `as ${a.profile}`, running(a.startedAt)].filter(Boolean).join(" · ");
     const open = a.sessionId != null && a.sessionId === openAgent;
-    const id = esc(a.sessionId);
-    return `<tr class="agent${open ? " open" : ""}"${a.sessionId ? ` data-act="agent-open" data-v="${id}"` : ""}><td><span class="tag ${cls}">${esc(label)}</span></td>
-      <td><button class="agent-name" id="a-${id}" aria-expanded="${open}">${esc(a.name || "Unnamed session")}</button>${notes ? `<div class="meta">${esc(notes)}</div>` : ""}</td>
-      <td title="${esc(a.folder)}">${esc(a.folder.split(/[\\/]/).filter(Boolean).pop() || a.folder)}</td><td class="t">${esc(running(a.startedAt))}<svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg></td></tr>${open ? agentDetails(a) : ""}`;
+    return `<li><button class="agent" id="a-${esc(a.sessionId ?? a.pid)}" aria-pressed="${open}" ${a.sessionId ? `data-act="agent-open" data-v="${esc(a.sessionId)}"` : "disabled"}>
+      <span><b>${esc(a.name || "Unnamed session")}</b><span class="meta">${esc(notes)}</span></span>${agentTag(a)}</button></li>`;
   }).join("");
+  const picked = openAgent && agents.find((a) => a.sessionId === openAgent);
   return top + `<div class="row" role="group" aria-label="Filter by state">${filters}</div>
-    <section class="panel">${rows ? `<div class="scroll"><table class="agents"><thead><tr><th style="width:120px">State</th><th>Agent</th><th style="width:24%">Folder</th><th style="width:100px">Running</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="meta" style="margin:0">No agents in this state right now.</p>`}</section>`;
+    <div class="agents${picked ? " split" : ""}">${rows ? `<ul>${rows}</ul>` : `<p class="meta" style="margin:0">No agents in this state right now.</p>`}${picked ? agentPanel(picked) : ""}</div>`;
 }
 
 /** Ask for a folder, starting at the last one used. Null when cancelled. */
@@ -587,7 +602,7 @@ document.addEventListener("click", async (ev) => {
       await act(call(cmd, { number: n, folder }), opened[cmd]);
       break;
     }
-    case "agent-open": if (!String(getSelection())) await toggleAgent(el.dataset.v); break;
+    case "agent-open": await toggleAgent(el.dataset.v); break;
     case "agent-filter": agentFilter = el.dataset.v; render(); break;
     case "browse": {
       const folder = await pickFolder();
